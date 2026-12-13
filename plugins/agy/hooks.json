@@ -1,0 +1,25 @@
+{
+  "llm-intercom": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy-intercom-session-start.py",
+        "timeout": 8
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy-intercom-pre-invocation.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -B ./scripts/agy-intercom-stop.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

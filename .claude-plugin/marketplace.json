@@ -1,0 +1,19 @@
+{
+  "name": "llm-intercom",
+  "description": "Local messaging and terminal display for Claude Code, Codex and Antigravity sessions.",
+  "owner": { "name": "LLM Intercom contributors" },
+  "plugins": [
+    {
+      "name": "llm-intercom",
+      "source": "./plugins/claude",
+      "description": "Exchange messages with Claude Code, Codex and Antigravity sessions on this machine.",
+      "version": "0.1.0"
+    },
+    {
+      "name": "llm-intercom-display",
+      "source": "./plugins/claude-display",
+      "description": "Show Intercom senders in the terminal and full messages in the expanded transcript.",
+      "version": "0.1.0"
+    }
+  ]
+}

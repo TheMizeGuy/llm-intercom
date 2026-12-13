@@ -1,0 +1,25 @@
+{
+  "description": "Start the LLM Intercom bridge and deliver pending messages after tool use.",
+  "modules": [
+    "./register.ts"
+  ],
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-B",
+              "${CLAUDE_PLUGIN_ROOT}/hooks/cli/drain_next.py"
+            ],
+            "timeout": 5,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "intercom": {
+    "command": "python3",
+    "args": [
+      "-B",
+      "-u",
+      "-I",
+      "-c",
+      "import os, runpy; from pathlib import Path; home = Path(os.environ.get('LLM_INTERCOM_HOME') or '~/.local/share/llm-intercom/intercom').expanduser(); runpy.run_path(str(home.parent / 'mcp-servers/intercom/server.py'), run_name='__main__')"
+    ],
+    "env": {
+      "LLM_INTERCOM_HARNESS": "claude"
+    }
+  }
+}

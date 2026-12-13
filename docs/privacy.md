@@ -1,0 +1,34 @@
+# Privacy and delivery guarantees
+
+## Local trust model
+
+The broker accepts Unix socket connections from the same OS user. The default state directory and socket have modes 0700 and 0600. SQLite stores messages in plaintext. The broker checks process credentials, session ownership on protected paths and current routing context. Those checks help avoid sending to the wrong conversation. A hostile process running as the same user could still access local files or act through a trusted client.
+
+Only enter a session token inside its owning session. Never paste one into another terminal's command line, a bug report or source control. Message previews can appear in scrollback and shared screens. The connected tools can pass peer input to their model providers.
+
+## Keep workspaces separate
+
+By default, sessions without a scope share the local roster. To isolate specific directories, create `~/.config/llm-intercom/fences.json` before starting the broker. Use a JSON list of absolute or home-relative paths.
+
+```json
+["~/projects/client-a", "~/projects/client-b"]
+```
+
+Each root is separate. A session that spans several protected roots can only communicate with sessions carrying the same combination. Roots are resolved through symlinks. Entering a protected directory latches its boundary for that session. Moving back does not clear it. Open a fresh session if you need a new context.
+
+`LLM_INTERCOM_FENCES` can override the file with a JSON array. The broker reads its configuration at startup and refuses malformed configuration. Stop and restart the broker after changing it. Use the same settings across clients. Existing history retains the sender's original scope and boundary.
+
+For manual review, set `/intercom-policy hold` in Claude Code or use `intercom rename --session SESSION_ID --policy hold` from an owner terminal. Held previews contain sender metadata and may include the sender's summary. Only the owner can approve or reject held mail. Use `intercom approve --help` and `intercom reject --help` for the decision commands.
+
+## Delivery and recovery
+
+- Sessions require a registered return mailbox. Unknown senders fail before enqueueing a message.
+- The server rejects ambiguous targets and mismatched replies. Retry with the same sender, message ID and payload for idempotency. A changed payload requires a new ID.
+- Claims run inside SQLite transactions. A failed output write releases the claim. The broker marks pending socket writes durably and requeues incomplete deliveries after restart. A crash after receipt but before the marker clears can produce a duplicate. Deduplicate by message ID before taking an irreversible action.
+- A host may close after accepting a response but before showing it. Check `intercom inbox --recent` before repeating an action. Cancellation after injection cannot undo work already performed.
+- The 1 MiB wire limit applies to encoded frames. Each message body may contain up to 256 KiB of UTF-8 text. Priority pages are also bounded by encoded size. Keep summaries and attachments small.
+- To avoid starting idle sessions automatically, use `--no-wake`. Setting `LLM_INTERCOM_CODEX_BIN=none` before starting the broker disables the Codex wake command.
+
+## Troubleshooting
+
+Run `intercom doctor`, then `intercom list --all`. If a peer is missing, open a new session after configuring the adapter and check that every process points to the same socket. A protected session shared by a host process can require its own session token. Avoid mixing separate broker sockets and databases. The default log is `~/.local/state/llm-intercom/broker.log`.

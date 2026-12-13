@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.sqlite3*
+*.sock
+*.pid
+*.log
+.env
+.env.*
+.DS_Store
+plugins/*/.claude-plugin/types/
+plugins/*/tsconfig.json

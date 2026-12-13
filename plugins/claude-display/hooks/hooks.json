@@ -1,0 +1,6 @@
+{
+  "description": "Format messages delivered by the llm-intercom plugin in the terminal.",
+  "modules": [
+    "./register.ts"
+  ]
+}

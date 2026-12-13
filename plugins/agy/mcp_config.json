@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "intercom": {
+      "command": "python3",
+      "args": [
+        "-B",
+        "-u",
+        "-c",
+        "import sys; sys.path = [p for p in sys.path if p]; import os, runpy; from pathlib import Path; home = Path(os.environ.get('LLM_INTERCOM_HOME') or '~/.local/share/llm-intercom/intercom').expanduser().resolve(); runpy.run_path(str(home.parent / 'mcp-servers/intercom/server.py'), run_name='__main__')"
+      ],
+      "env": {
+        "LLM_INTERCOM_HARNESS": "agy"
+      },
+      "timeoutSeconds": 610
+    }
+  }
+}

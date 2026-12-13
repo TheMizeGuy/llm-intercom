@@ -1,0 +1,8 @@
+{
+  "name": "llm-intercom",
+  "version": "0.1.0",
+  "description": "Exchange messages with other local agent sessions in Claude Code. Inspect the inbox with /intercom and control inbound messages with /intercom-policy.",
+  "author": {
+    "name": "LLM Intercom contributors"
+  }
+}
