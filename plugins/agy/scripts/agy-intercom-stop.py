@@ -63,7 +63,7 @@ def main() -> int:
             state = common.load_state(conv_id, artifact_dir)
             stop_continuations = int(state.get("stop_continuations") or 0)
             if stop_continuations < MAX_STOP_CONTINUATIONS:
-                if common.emit_claim(cli, conv_id, "agy-stop", ("now", "next", "later"), False):
+                if common.emit_claim(cli, conv_id, "agy-stop", ("now", "next", "later"), False, wake_only=True):
                     state["stop_continuations"] = stop_continuations + 1
                     common.save_state(conv_id, state, artifact_dir)
                     return 0

@@ -158,16 +158,18 @@ def emit_system_message(message: str) -> None:
 
 
 def emit_claim(
-    cli: intercom_client.IntercomClient, conv_id: str, claimer: str, priorities: Sequence[str], is_busy: bool
+    cli: intercom_client.IntercomClient, conv_id: str, claimer: str, priorities: Sequence[str],
+    is_busy: bool, *, wake_only: bool = False,
 ) -> bool:
-    claimed = cli.claim_inbox(
-        conv_id, priorities=priorities, claimer=claimer,
-        format_mode="busy" if is_busy else "idle", timeout=0.45,
-    )
-    msgs = claimed.get("messages") or []
-    if not msgs:
-        return False
+    msgs = []
     try:
+        claimed = cli.claim_inbox(
+            conv_id, priorities=priorities, claimer=claimer, wake_only=wake_only,
+            format_mode="busy" if is_busy else "idle", timeout=0.45,
+        )
+        msgs = claimed.get("messages") or []
+        if not msgs:
+            return False
         formatted = (claimed.get("formatted_block") or "").strip()
         if not formatted:
             formatted = "\n\n".join(
@@ -182,10 +184,11 @@ def emit_claim(
         return True
     except Exception:
         try:
-            cli.rollback_claim(
-                conv_id, [m["message_id"] for m in msgs], expected_claimer=claimer,
-                detail="hook output failed", timeout=0.45,
-            )
+            if msgs:
+                cli.rollback_claim(
+                    conv_id, [m["message_id"] for m in msgs], expected_claimer=claimer,
+                    detail="hook output failed", timeout=0.45,
+                )
         finally:
             if not is_busy:
                 cli.presence(conv_id, status="idle")

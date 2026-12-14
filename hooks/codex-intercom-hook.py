@@ -81,6 +81,8 @@ def _extract_session_id(payload: Dict[str, Any]) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
+    if "session_id" in payload or "thread_id" in payload:
+        return ""
     env_val = (os.environ.get("CODEX_THREAD_ID") or "").strip()
     return env_val
 
@@ -167,11 +169,13 @@ def _handle_session_start(payload: Dict[str, Any], sid: str, cwd: str) -> Dict[s
 
 def _claim(
     client: Any, sid: str, claimer: str, on_failure: Optional[ExitStack],
-    priorities: tuple[str, ...] = ("now", "next", "later"), mode: str = "busy",
+    priorities: tuple[str, ...] = ("now", "next", "later"), mode: str = "busy", wake_only: bool = False,
 ) -> tuple[str, str]:
     if on_failure is not None and mode == "idle":
         on_failure.callback(client.presence, sid, status="idle")
-    claimed = client.claim_inbox(sid, priorities=priorities, claimer=claimer, format_mode=mode)
+    claimed = client.claim_inbox(
+        sid, priorities=priorities, claimer=claimer, format_mode=mode, wake_only=wake_only,
+    )
     msgs = claimed.get("messages")
     if not msgs:
         return "", ""
@@ -247,10 +251,11 @@ def _handle_user_prompt_submit(
             reg_kwargs["permission_mode"] = perm.strip()
         client.register(**reg_kwargs)
 
-    if prompt.strip() and not proto.is_peer_wake_text(prompt):
+    peer_wake = proto.is_peer_wake_text(prompt)
+    if prompt.strip() and not peer_wake:
         client.human_turn(sid)
 
-    formatted, notice = _claim(client, sid, "codex-user-prompt", on_failure)
+    formatted, notice = _claim(client, sid, "codex-user-prompt", on_failure, wake_only=peer_wake)
     if formatted:
         return {
             "systemMessage": notice,
@@ -305,7 +310,7 @@ def _handle_stop(
         return {}
 
     if not payload.get("stop_hook_active"):
-        formatted, notice = _claim(client, sid, "codex-stop", on_failure, mode="idle")
+        formatted, notice = _claim(client, sid, "codex-stop", on_failure, mode="idle", wake_only=True)
         if formatted:
             return {"decision": "block", "reason": formatted, "systemMessage": notice}
 

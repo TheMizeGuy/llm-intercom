@@ -23,6 +23,10 @@ Run `intercom relay status` in the conversation's shell to check. If needed,
 run `intercom relay start` there and use `intercom relay stop` to disable it.
 The wake command carries a notification. The hook reads the message locally.
 
+A wake or end-of-turn check leaves quiet mail for a regular invocation. If
+two consecutive conversation responses exceed 8 MiB, the relay backs off
+and falls back to hook delivery. A later invocation can start a new relay.
+
 ## Compact preview
 
 Run `intercom inbox --recent --brief` from inside the receiving conversation

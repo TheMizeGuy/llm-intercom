@@ -926,6 +926,67 @@ class LiveBrokerHookTests(unittest.TestCase):
         assert row_repeat is not None
         self.assertEqual(int(row_repeat["human_turn_seq"]), seq_before_wake + 1)
 
+    def test_transient_hook_errors_preserve_human_reset_and_end_busy_state(self) -> None:
+        sid = "agy-retry"
+        self.cli.register(session_id=sid, harness="agy", cwd=self.work_cwd)
+        payload = {
+            "conversationId": sid, "invocationNum": 0, "lastUserInput": "Resume",
+            "terminationReason": "NO_TOOL_CALL", "cwd": self.work_cwd,
+            "artifactDirectoryPath": os.path.join(self.tmpdir.name, "art-retry"),
+        }
+
+        def fail_call(event, method, error):
+            spec = importlib.util.spec_from_file_location(event, HOOK_SCRIPTS[event])
+            assert spec is not None and spec.loader is not None
+            hook = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(hook)
+            with mock.patch.dict(os.environ, self._base_env()), \
+                 mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                 mock.patch.object(sys, "stdout", io.StringIO()) as output, \
+                 mock.patch.object(intercom_client.IntercomClient, method, side_effect=error) as rpc:
+                self.assertEqual(hook.main(), 0)
+                rpc.assert_called_once()
+                self.assertEqual(json.loads(output.getvalue()), {})
+
+        fail_call("PreInvocation", "human_turn", intercom_client.IntercomClientError("E_RATE_LIMITED", "busy"))
+        self.assertEqual(_read_session_row(self.db_path, sid)["human_turn_seq"], 0)
+        rc, out, err, _ = _run_hook(HOOK_SCRIPTS["PreInvocation"], payload, self._base_env())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {})
+        row = _read_session_row(self.db_path, sid)
+        self.assertEqual(row["human_turn_seq"], 1)
+        self.assertEqual(row["status"], "busy")
+        fail_call("Stop", "claim_inbox", intercom_client.BrokerUnavailableError("timeout"))
+        self.assertEqual(_read_session_row(self.db_path, sid)["status"], "idle")
+
+    def test_wake_and_stop_skip_silent_mail_until_regular_invocation(self) -> None:
+        sid = "agy-quiet"
+        self.cli.register(session_id=sid, harness="agy", cwd=self.work_cwd)
+        self.cli.register(session_id="peer", harness="claude", cwd=self.work_cwd)
+        for i in range(10):
+            self.cli.send("peer", sid, f"quiet-{i}", priority="now", no_wake=True)
+        self.cli.send("peer", sid, "wake-me", priority="later")
+        payload = {
+            "conversationId": sid, "invocationNum": 0, "cwd": self.work_cwd,
+            "artifactDirectoryPath": os.path.join(self.tmpdir.name, "art-quiet"),
+            "lastUserInput": proto.format_pointer_wake_signal(priority="later"),
+        }
+        rc, out, err, _ = _run_hook(HOOK_SCRIPTS["PreInvocation"], payload, self._base_env())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("wake-me", _assert_strict_inject_steps(json.loads(out)))
+        self.assertNotIn("quiet-", out)
+        payload["terminationReason"] = "NO_TOOL_CALL"
+        rc, out, err, _ = _run_hook(HOOK_SCRIPTS["Stop"], payload, self._base_env())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {})
+        self.assertEqual(_read_session_row(self.db_path, sid)["status"], "idle")
+        self.assertEqual(self.cli.peek_inbox(sid)["unread_count"], 10)
+        payload["lastUserInput"] = "Check pending messages"
+        rc, out, err, _ = _run_hook(HOOK_SCRIPTS["PreInvocation"], payload, self._base_env())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("quiet-9", _assert_strict_inject_steps(json.loads(out)))
+        self.assertEqual(self.cli.peek_inbox(sid)["unread_count"], 0)
+
     def test_stop_idle_continue_guards_and_cap(self) -> None:
         conv_id = "agy-stop-conv-001"
         art_dir = os.path.join(self.tmpdir.name, "art-stop")
@@ -1202,6 +1263,14 @@ class LiveBrokerHookTests(unittest.TestCase):
             self.assertNotIn("eligible", api.call_args.args[1])
             self.assertIn("1 pending cross-session message (priority=later)", api.call_args.args[1])
             self.assertTrue(relay._pending_drain.is_set())
+            relay._wake_cooldown_s = 0
+            for _ in range(2):
+                self.assertEqual(self.cli.claim_inbox(sid)["count"], 10)
+                relay._drain_pending_inbox()
+            self.assertEqual(api.call_count, 3)
+            self.assertEqual(self.cli.claim_inbox(sid)["messages"][0]["text"], "eligible")
+            relay._drain_pending_inbox()
+            self.assertFalse(relay._pending_drain.is_set())
 
     def test_pre_invocation_workspace_change_and_fenced_relay_recovery(self) -> None:
         sid = "agy-resume"
@@ -1302,6 +1371,26 @@ class LiveBrokerHookTests(unittest.TestCase):
                 relay._ls_dead_since = time.monotonic() - 10
         self.assertTrue(relay._stop_event.is_set())
         self.assertFalse(relay._unregister_on_exit)
+
+    def test_relay_backs_off_then_falls_back_to_hooks_on_oversized_conversation(self) -> None:
+        import agy_wake_relay
+
+        relay = agy_wake_relay.AgyWakeRelay(
+            "oversize", self.work_cwd, socket_path=self.sock_path, ls_address="127.0.0.1:19996",
+        )
+        with mock.patch.object(agy_wake_relay, "_MAX_CONVERSATION_BYTES", 32), \
+             mock.patch.object(agy_wake_relay._NO_PROXY_OPENER, "open",
+                               side_effect=lambda *a, **kw: io.BytesIO(b"x" * 33)) as request, \
+             mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(relay.query_run_state(), ("ERROR", None))
+            self.assertEqual(relay.query_run_state(), ("ERROR", None))
+            request.assert_called_once()
+            self.assertFalse(relay._stop_event.is_set())
+            relay._oversize_retry_at = time.monotonic() - 1
+            self.assertEqual(relay.query_run_state(), ("ERROR", None))
+            self.assertEqual(request.call_count, 2)
+            self.assertTrue(relay._stop_event.is_set())
+            self.assertFalse(relay._unregister_on_exit)
 
     def test_relay_validates_ack_before_accepting_ownership(self) -> None:
         import agy_wake_relay

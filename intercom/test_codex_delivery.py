@@ -188,6 +188,26 @@ class CodexDeliveryTests(unittest.TestCase):
             self.assertEqual(json.loads(stream.getvalue()), {})
         self.assertEqual(self.cli.peek_inbox(self.sid)["unread_count"], 1)
 
+    def test_invalid_explicit_identifier_does_not_select_ambient_session(self):
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=self.sid):
+            self.assertEqual(self.hook._extract_session_id({}), self.sid)
+            for key in ("session_id", "thread_id"):
+                for value in (None, 123, [], "", "   "):
+                    self.assertEqual(self.hook._extract_session_id({key: value}), "")
+
+    def test_wake_and_stop_leave_quiet_mail_for_active_turns(self):
+        for i in range(12):
+            self.cli.send("sender", self.sid, f"quiet-{i}", priority="now", no_wake=True)
+        self.cli.send("sender", self.sid, "wakeable", priority="later")
+        output = self.invoke("UserPromptSubmit", prompt=proto.format_pointer_wake_signal())
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("wakeable", context)
+        self.assertNotIn("quiet-", context)
+        self.assertEqual(self.invoke("Stop"), {})
+        self.assertEqual(self.cli.peek_inbox(self.sid)["unread_count"], 12)
+        output = self.invoke("UserPromptSubmit", prompt="Check mail")
+        self.assertIn("quiet-0", output["hookSpecificOutput"]["additionalContext"])
+
     def test_stop_reports_idle_after_transient_claim_failure(self):
         original_connect = socket.socket.connect
         attempted = []

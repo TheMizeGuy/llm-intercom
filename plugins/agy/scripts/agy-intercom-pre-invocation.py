@@ -52,6 +52,7 @@ def main() -> int:
             auto_start=False,
         )
 
+        peer_wake = False
         if invocation_num == 0:
             raw_art = payload.get("artifactDirectoryPath")
             artifact_dir = raw_art if isinstance(raw_art, str) and raw_art.strip() else None
@@ -113,15 +114,17 @@ def main() -> int:
 
             stripped = last_input.strip()
             if stripped:
+                peer_wake = common.is_peer_wake_input(stripped)
                 input_hash = common.hash_text(stripped)
                 if input_hash != state.get("last_input_hash"):
-                    state["last_input_hash"] = input_hash
-                    state_dirty = True
-                    if not common.is_peer_wake_input(stripped):
-                        try:
+                    try:
+                        if not peer_wake:
                             cli.human_turn(conv_id)
-                        except intercom_client.IntercomClientError:
-                            pass
+                    except (intercom_client.IntercomClientError, intercom_client.BrokerUnavailableError):
+                        pass
+                    else:
+                        state["last_input_hash"] = input_hash
+                        state_dirty = True
 
             if state_dirty:
                 common.save_state(conv_id, state, artifact_dir)
@@ -130,7 +133,7 @@ def main() -> int:
             common.latch_workspace_fence(cli, conv_id, payload)
 
         priorities = ("now", "next", "later") if invocation_num == 0 else ("now", "next")
-        if common.emit_claim(cli, conv_id, "agy-pre-invocation", priorities, True):
+        if common.emit_claim(cli, conv_id, "agy-pre-invocation", priorities, True, wake_only=peer_wake):
             return 0
 
         common.emit_json({})

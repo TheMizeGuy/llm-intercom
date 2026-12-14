@@ -247,9 +247,11 @@ class AgyWakeRelay:
         self._wake_cooldown_s: float = _WAKE_COOLDOWN_S
         self._last_wake_ts: float = 0.0
         self._last_wake_ids: Tuple[str, ...] = ()
+        self._last_unread_count = 0
         self._wake_attempts = 0
         self._ls_state_lock = threading.Lock()
         self._ls_dead_since: Optional[float] = None
+        self._oversize_retry_at = 0.0
 
     def redact(self, text: str) -> str:
         """Scrub in-RAM Antigravity secrets before any log or receipt output."""
@@ -309,6 +311,8 @@ class AgyWakeRelay:
         """Query Antigravity GetConversation in RAM. Returns (status, runState)."""
         if not self._ls_address:
             return ("NO_LS", None)
+        if time.monotonic() < self._oversize_retry_at:
+            return ("ERROR", None)
         base = self._ls_address.rstrip("/")
         if not (base.startswith("http://") or base.startswith("https://")):
             base = f"http://{base}"
@@ -324,7 +328,12 @@ class AgyWakeRelay:
             with _NO_PROXY_OPENER.open(req, timeout=_GET_CONV_TIMEOUT_S) as resp:
                 raw = resp.read(_MAX_CONVERSATION_BYTES + 1)
                 if len(raw) > _MAX_CONVERSATION_BYTES:
+                    if self._oversize_retry_at:
+                        self.stop("GetConversation repeatedly exceeded size limit, falling back to hooks")
+                    else:
+                        self._oversize_retry_at = time.monotonic() + _LS_DEAD_THRESHOLD_S
                     return ("ERROR", None)
+                self._oversize_retry_at = 0.0
                 data = json.loads(raw.decode("utf-8", "replace"))
                 run_state = _extract_run_state(data)
                 self._note_ls_status("OK")
@@ -420,9 +429,12 @@ class AgyWakeRelay:
                 if m.get("message_id") and not m.get("no_wake")
             ]
             ids = tuple(m["message_id"] for m in wakeable)
-            if ids != self._last_wake_ids:
-                self._last_wake_ids = ids
+            # Hooks lacking a wake banner may drain higher-priority silent mail first.
+            unread = peek["unread_count"]
+            if ids != self._last_wake_ids or unread < self._last_unread_count:
                 self._wake_attempts = 0
+            self._last_wake_ids = ids
+            self._last_unread_count = unread
             # A pointer only starts the hook. Recheck after cooldown for unclaimed pages,
             # but do not keep starting turns when the same page never drains.
             if not ids or self._stop_event.is_set() or self._wake_attempts >= 2:
