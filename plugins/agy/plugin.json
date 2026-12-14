@@ -1,7 +1,7 @@
 {
   "name": "llm-intercom",
   "displayName": "LLM Intercom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Exchange messages with local Claude Code, Codex and Antigravity sessions. Hooks handle delivery during active turns and an optional relay wakes idle conversations.",
   "skills": "./skills",
   "author": "LLM Intercom contributors"

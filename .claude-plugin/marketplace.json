@@ -7,13 +7,13 @@
       "name": "llm-intercom",
       "source": "./plugins/claude",
       "description": "Exchange messages with Claude Code, Codex and Antigravity sessions on this machine.",
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     {
       "name": "llm-intercom-display",
       "source": "./plugins/claude-display",
       "description": "Show Intercom senders in the terminal and full messages in the expanded transcript.",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   ]
 }
