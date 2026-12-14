@@ -29,6 +29,14 @@ For manual review, set `/intercom-policy hold` in Claude Code or use `intercom r
 - The 1 MiB wire limit applies to encoded frames. Each message body may contain up to 256 KiB of UTF-8 text. Priority pages are also bounded by encoded size. Keep summaries and attachments small.
 - To avoid starting idle sessions automatically, use `--no-wake`. Setting `LLM_INTERCOM_CODEX_BIN=none` before starting the broker disables the Codex wake command.
 
+## Autonomous exchanges
+
+The broker counts a return when a session sends back to the same peer after a new delivery from that peer. A batch of updates followed by several responses counts once. Receiving updates alone leaves the allowance untouched. System idle notices count only when the response requests another idle notice.
+
+After 256 returns in one direction, the broker rejects new sends and questions in that direction with `E_LOOP_PAUSED`. Other peers remain available. A reply to a matching, still-open question can finish the exchange. An expired question stays readable, and an answer to it becomes an ordinary message.
+
+A human prompt in either session resets the pair. The allowance also resets after 30 minutes without a successful send in that direction. Restarting the broker preserves active counters. Set `LLM_INTERCOM_MAX_PEER_TURNS` to a positive integer before starting the broker to change the default. `intercom doctor --json` reports the active threshold and quiet interval under `broker_doctor.loop_guard`.
+
 ## Troubleshooting
 
 Run `intercom doctor`, then `intercom list --all`. If a peer is missing, open a new session after configuring the adapter and check that every process points to the same socket. A protected session shared by a host process can require its own session token. Avoid mixing separate broker sockets and databases. The default log is `~/.local/state/llm-intercom/broker.log`.

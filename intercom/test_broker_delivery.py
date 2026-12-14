@@ -1,6 +1,7 @@
 """Ask delivery and retry regressions against isolated broker subprocesses."""
 from __future__ import annotations
 
+import asyncio
 import select
 import socket
 import time
@@ -8,6 +9,35 @@ import unittest
 from typing import Optional
 
 from test_adversarial import IsolatedBroker, NativeWireClient, iclient, proto
+from broker import IntercomBroker
+
+
+class AnswerDrainTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_reader_holds_answer_until_transport_drains(self) -> None:
+        broker = IntercomBroker("unused.sock", "unused.sqlite", None)
+        sender, receiver = socket.socketpair()
+        self.addCleanup(receiver.close)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        receiver.setblocking(False)
+        _, writer = await asyncio.open_unix_connection(sock=sender)
+        self.addAsyncCleanup(writer.wait_closed)
+        self.addCleanup(writer.transport.abort)
+        writer.transport.set_write_buffer_limits(high=512 * 1024, low=32 * 1024)
+        original = writer.transport.get_write_buffer_limits()
+        result = {"reply_message": {"text": "a" * proto.MAX_TEXT_BYTES}}
+        frame = proto.encode_ndjson({"id": "slow", "ok": True, **result})
+        task = asyncio.create_task(broker._write_answer(writer, "slow", result))
+        loop = asyncio.get_running_loop()
+        data = bytearray(await asyncio.wait_for(loop.sock_recv(receiver, 1), 2))
+        self.assertGreater(writer.transport.get_write_buffer_size(), 0)
+        self.assertEqual(writer.transport.get_write_buffer_limits(), (0, 0))
+        while len(data) < len(frame):
+            chunk = await asyncio.wait_for(loop.sock_recv(receiver, 65536), 2)
+            self.assertTrue(chunk)
+            data.extend(chunk)
+        self.assertEqual(data, frame)
+        self.assertTrue(await task)
+        self.assertEqual(writer.transport.get_write_buffer_limits(), original)
 
 
 class BrokerDeliveryTests(unittest.TestCase):
@@ -48,7 +78,9 @@ class BrokerDeliveryTests(unittest.TestCase):
         self.client.send(**self.question, expects_reply=True)
         short = self.start_ask(timeout_ms=1000)
         long = self.start_ask(timeout_ms=5000)
-        self.assertEqual(short.recv_json()["code"], "E_ASK_TIMEOUT")
+        timeout = short.recv_json()
+        self.assertEqual(timeout["code"], "E_ASK_TIMEOUT")
+        self.assertTrue(timeout["retryable"])
         readable, _, _ = select.select([long.sock], [], [], 0.25)
         self.assertFalse(readable, "Long waiter expired with the short waiter")
         self.client.reply("peer", "answer", reply_to="q1")
@@ -192,6 +224,9 @@ class BrokerDeliveryTests(unittest.TestCase):
                     self.client.ask(**self.question, timeout_ms=1000)
                 self.assertEqual(ctx.exception.code, original["code"])
                 self.assertEqual(ctx.exception.payload.get("ask_message_id"), mid)
+                if outcome == "timeout":
+                    self.assertFalse(original["retryable"])
+                    self.assertFalse(ctx.exception.payload["retryable"])
 
     def test_refusal_finishes_waiter_and_unblocks_reverse_ask(self) -> None:
         waiter = self.start_ask()

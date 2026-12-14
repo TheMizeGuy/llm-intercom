@@ -353,6 +353,101 @@ for sid in ("same", "implicit"):
         page = self.cli.call("peek_inbox", dict(query, priorities=["later"]))
         self.assertEqual([m["message_id"] for m in page["messages"]], [mid])
         self.assertEqual(self.cli.peek_inbox("receiver")["unread_count"], 21)
+        claim = self.cli.call("claim_inbox", dict(query, wake_only=True))
+        self.assertEqual([m["message_id"] for m in claim["messages"]], [mid])
+        self.assertEqual(self.cli.peek_inbox("receiver")["unread_count"], 20)
+
+    def test_failed_claim_wakes_codex_that_went_idle_during_write(self) -> None:
+        probe = self._wake_probe()
+        mid = self.cli.send("sender", "receiver", "probe" + "\x01" * 145000)["message_id"]
+        stream = self._wire()
+        stream.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        stream.send_json({"id": "partial", "op": "claim_inbox", "session_id": "receiver"})
+        self.assertEqual(stream.sock.recv(1), b"{")
+        self.cli.presence("receiver", status="idle")
+        self.assertEqual(self.cli.peek_inbox("receiver")["unread_count"], 0)
+        stream.close()
+        probe.settimeout(3.0)
+        self.assertEqual(probe.recv(100), b"receiver")
+        self.assertEqual(self.cli.claim_inbox("receiver")["messages"][0]["message_id"], mid)
+
+    def test_priority_claim_rearms_previously_signaled_backlog(self) -> None:
+        probe = self._wake_probe()
+        mid = self.cli.send("sender", "receiver", "waiting", priority="later")["message_id"]
+        db = sqlite3.connect(self.env.db_path)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE messages SET wake_dispatched_at_ms=? WHERE message_id=?", (proto.now_ms(), mid))
+        self.cli.send("sender", "receiver", "overtook", priority="now")
+        claimed = self.cli.claim_inbox("receiver", claimer="codex-user-prompt", max_count=1, wake_only=True)
+        self.assertEqual(claimed["messages"][0]["text"], "overtook")
+        self.cli.presence("receiver", status="idle")
+        probe.settimeout(3.0)
+        self.assertEqual(probe.recv(100), b"receiver")
+        self.assertEqual(self.cli.claim_inbox("receiver")["messages"][0]["message_id"], mid)
+
+    def test_signaled_mail_wakes_again_only_on_reconnect(self) -> None:
+        probe = self._wake_probe()
+        mid = self.cli.send("sender", "receiver", "still pending")["message_id"]
+        db = sqlite3.connect(self.env.db_path)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE messages SET wake_dispatched_at_ms=? WHERE message_id=?", (proto.now_ms(), mid))
+        self.cli.presence("receiver", status="idle")
+        probe.settimeout(0.4)
+        with self.assertRaises(socket.timeout):
+            probe.recv(100)
+        self.cli.unregister("receiver")
+        self.cli.register(session_id="receiver", harness="codex", cwd=self.env.unfenced_cwd, status="idle")
+        probe.settimeout(3.0)
+        self.assertEqual(probe.recv(100), b"receiver")
+        self.assertEqual(self.cli.claim_inbox("receiver")["messages"][0]["message_id"], mid)
+
+    def test_closed_codex_session_is_not_woken_before_reaper(self) -> None:
+        probe = self._wake_probe()
+        subprocess.run(
+            [_broker_python(), "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from client import IntercomClient
+c = IntercomClient(sys.argv[2], auto_start=False)
+c.register(session_id="departed", harness="codex", cwd=sys.argv[3], status="idle")
+""", INTERCOM_DIR, self.env.native_sock, self.env.unfenced_cwd],
+            env=self.env.build_env(), cwd=self.env.unfenced_cwd, check=True, timeout=5.0,
+        )
+        self.cli.send("sender", "departed", "keep for later")
+        probe.settimeout(0.4)
+        with self.assertRaises(socket.timeout):
+            probe.recv(100)
+        self.assertEqual(self.cli.peek_inbox("departed")["unread_count"], 1)
+
+    def test_delayed_wake_cannot_overwrite_a_rollback(self) -> None:
+        probe = self._wake_probe()
+        fake = Path(self.env.tmpdir, "fake-codex")
+        gate = os.path.join(self.env.tmpdir, "gate.sock")
+        fake.write_text(
+            f"#!{_broker_python()} -B\n"
+            "import os, socket, sys\n"
+            "with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:\n"
+            f"    if not os.path.exists({gate!r}):\n"
+            f"        s.bind({gate!r})\n"
+            f"        s.sendto(b'waiting', {probe.getsockname()!r})\n"
+            "        s.settimeout(2.0)\n"
+            "        s.recv(10)\n"
+            "    else:\n"
+            f"        s.sendto(b'retry', {probe.getsockname()!r})\n",
+            encoding="utf-8",
+        )
+        self.cli.presence("receiver", status="idle")
+        mid = self.cli.send("sender", "receiver", "arrived")["message_id"]
+        probe.settimeout(3.0)
+        self.assertEqual(probe.recv(100), b"waiting")
+        self.assertEqual(self.cli.claim_inbox("receiver", claimer="listener")["count"], 1)
+        self.cli.rollback_claim("receiver", [mid], expected_claimer="listener")
+        probe.sendto(b"done", gate)
+        probe.settimeout(6.0)
+        self.assertEqual(probe.recv(100), b"retry")
+        self.assertEqual(self.cli.claim_inbox("receiver")["messages"][0]["message_id"], mid)
 
     def test_wake_coalesces_then_rechecks_mail_after_cooldown(self) -> None:
         probe = self._wake_probe()

@@ -431,7 +431,7 @@ class AdversarialIntercomTests(unittest.TestCase):
                 name="session-b",
             )
 
-            # Deliver & claim 3 distinct peer turns on session A.
+            # A makes three returns to B, while B has made two.
             for turn in range(1, 4):
                 cli.send(
                     from_session="loop-b",
@@ -440,6 +440,9 @@ class AdversarialIntercomTests(unittest.TestCase):
                 )
                 claimed = cli.claim_inbox(session_id="loop-a", max_count=1)
                 self.assertEqual(len(claimed["messages"]), 1)
+
+                cli.send(from_session="loop-a", to="loop-b", message=f"return-{turn}")
+                self.assertEqual(cli.claim_inbox("loop-b")["count"], 1)
 
             # A's next non-reply send MUST fail with E_LOOP_PAUSED.
             with self.assertRaises(iclient.IntercomClientError) as ctx_send:
@@ -1501,7 +1504,11 @@ class AdversarialIntercomTests(unittest.TestCase):
             self.assertTrue(expired_ask_id)
 
             # B claims the timed-out ask and replies late
-            b_late_msgs = cli.claim_inbox("ask-b")["messages"]
+            self.assertFalse(cli.peek_inbox("ask-b")["messages"][0]["expects_reply"])
+            late_delivery = cli.claim_inbox("ask-b")
+            b_late_msgs = late_delivery["messages"]
+            self.assertFalse(b_late_msgs[0]["expects_reply"])
+            self.assertNotIn("This peer is waiting", late_delivery["formatted_block"])
             self.assertEqual(len(b_late_msgs), 1)
             self.assertEqual(b_late_msgs[0]["message_id"], expired_ask_id)
 
@@ -1731,6 +1738,7 @@ class AdversarialIntercomTests(unittest.TestCase):
                 {"native_subscribers", "pending_asks", "codex_wake_enabled", "codex_bin_resolved"},
             )
             self.assertTrue(doc["runtime"]["codex_wake_enabled"])
+            self.assertEqual(doc["loop_guard"], {"max_returns_per_peer": 256, "peer_quiet_ms": 1_800_000})
 
             # Register claude, agy, and idle codex sessions (with default name derivation check)
             s_claude = cli.register(
@@ -2051,10 +2059,12 @@ class AdversarialIntercomTests(unittest.TestCase):
                 session_id="lb-b", harness="codex", cwd=env.unfenced_cwd, name="lb-b"
             )
 
-            # Exhaust A's 3-turn peer budget
+            # Reach the three-return limit for A sending to B.
             for i in range(3):
                 cli.send(from_session="lb-b", to="lb-a", message=f"turn-{i}")
                 cli.claim_inbox("lb-a", max_count=1)
+                cli.send(from_session="lb-a", to="lb-b", message=f"return-{i}")
+                self.assertEqual(cli.claim_inbox("lb-b")["count"], 1)
 
             # Confirm A is loop-paused
             with self.assertRaises(iclient.IntercomClientError) as ctx1:

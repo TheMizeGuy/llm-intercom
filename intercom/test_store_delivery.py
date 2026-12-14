@@ -32,6 +32,217 @@ class StoreDeliveryTests(unittest.TestCase):
     def send(self, mid, **kwargs):
         return self.db.enqueue_message("a", "b", kwargs.pop("text", mid), message_id=mid, **kwargs)
 
+    def test_one_way_updates_and_other_peers_never_spend_return_budget(self):
+        self.register("c")
+        self.db.max_peer_turns = 2
+        for i in range(40):
+            self.send(f"status-{i}")
+            self.db.enqueue_message("c", "b", f"progress-{i}")
+            self.assertEqual(len(self.db.claim_inbox("b")), 2)
+        self.assertEqual(self.db.get_session("b")["peer_turns_since_human"], 40)
+        for i in range(20):
+            self.db.enqueue_message("b", "a", f"outgoing-{i}")
+        self.db.enqueue_message("b", "c", "independent")
+
+    def test_parallel_answers_to_one_batch_use_one_turn(self):
+        self.db.max_peer_turns = 2
+        self.send("q1", expects_reply=True)
+        self.send("q2", expects_reply=True)
+        self.db.claim_inbox("b")
+        for q in ("q1", "q2"):
+            self.db.enqueue_message("b", "a", f"answer-{q}", reply_to=q)
+        self.db.enqueue_message("b", "a", "follow-up")
+        self.send("next")
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "a", "another return")
+        with self.assertRaises(IntercomError) as err:
+            self.db.enqueue_message("b", "a", "blocked")
+        self.assertEqual(err.exception.code, "E_LOOP_PAUSED")
+
+    def test_human_prompt_separates_same_millisecond_deliveries(self):
+        self.db.max_peer_turns = 1
+        with mock.patch("time.time", return_value=proto.now_ms() / 1000):
+            self.send("old")
+            self.db.claim_inbox("b")
+            self.db.mark_human_turn("a")
+            self.db.enqueue_message("b", "a", "independent")
+            self.db.enqueue_message("b", "a", "still independent")
+            self.send("fresh")
+            self.db.claim_inbox("b")
+            self.db.enqueue_message("b", "a", "response")
+            with self.assertRaises(IntercomError) as err:
+                self.db.enqueue_message("b", "a", "over limit")
+            self.assertEqual(err.exception.code, "E_LOOP_PAUSED")
+
+    def test_provisional_injection_cannot_charge_an_unrelated_send(self):
+        self.db.max_peer_turns = 1
+        self.send("provisional")
+        self.db.claim_inbox("b", pending_delivery="writing")
+        self.db.enqueue_message("b", "a", "during write")
+        self.db.rollback_claim("b", ["provisional"])
+        self.db.enqueue_message("b", "a", "after rollback")
+
+    def test_idle_notices_only_count_for_a_new_watch(self):
+        self.db.max_peer_turns = 1
+        self.send("watch", notify_when_idle=True)
+        self.db.update_presence("b", status="idle")
+        self.db.claim_inbox("a")
+        self.send("regular")
+        self.send("watch-again", notify_when_idle=True)
+        self.db.update_presence("b", status="idle")
+        self.db.claim_inbox("a")
+        self.send("third-watch", notify_when_idle=True)
+        with self.assertRaises(IntercomError) as err:
+            self.send("over-limit")
+        self.assertEqual(err.exception.code, "E_LOOP_PAUSED")
+
+    def test_default_guard_stops_real_loop_only_after_256_returns(self):
+        self.assertEqual(self.db.max_peer_turns, 256)
+        self.register("c")
+        with mock.patch("time.time", return_value=proto.now_ms() / 1000):
+            for i in range(256):
+                self.send(f"question-{i}")
+                self.db.claim_inbox("b")
+                self.db.enqueue_message("b", "a", f"answer-{i}", message_id=f"reply-{i}")
+                self.db.claim_inbox("a")
+            replay = self.db.enqueue_message("b", "a", "answer-255", message_id="reply-255")
+            self.assertTrue(replay["replayed"])
+            with self.assertRaises(IntercomError) as err:
+                self.db.enqueue_message("b", "a", "blocked", message_id="overflow")
+            self.assertEqual(err.exception.code, "E_LOOP_PAUSED")
+            self.assertIsNone(self.db.get_message("overflow"))
+            self.db.enqueue_message("b", "c", "independent")
+
+    def test_pair_pause_survives_restart_and_denial_is_atomic(self):
+        self.db.max_peer_turns = 1
+        self.send("one")
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "a", "first", message_id="accepted")
+        self.db.conn.execute("UPDATE sessions SET loop_paused=1 WHERE session_id='b'")
+        self.db.close()
+        self.db = IntercomStore(os.path.join(self.cwd, "mail.sqlite"), max_peer_turns=1)
+        self.addCleanup(self.db.close)
+        self.assertFalse(self.db.get_session("b")["loop_paused"])
+        self.register("b", harness="codex")
+        with self.assertRaises(IntercomError) as error:
+            self.db.enqueue_message("b", "a", "denied", supersedes="accepted", expects_reply=True,
+                                    notify_when_idle=True, message_id="denied")
+        self.assertEqual(error.exception.code, "E_LOOP_PAUSED")
+        self.assertEqual(self.db.get_message("accepted")["state"], "queued")
+        self.assertIsNone(self.db.get_message("denied"))
+        self.assertEqual(self.db.get_open_asks_for("a"), [])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM idle_watches").fetchone()[0], 0)
+        self.db.mark_human_turn("a")
+        self.db.enqueue_message("b", "a", "resumed")
+
+    def test_quiet_reset_is_not_extended_by_rejected_attempts(self):
+        self.db.max_peer_turns = 1
+        start = proto.now_ms()
+        with mock.patch("time.time", return_value=start / 1000) as clock:
+            self.send("one")
+            self.db.claim_inbox("b")
+            self.db.enqueue_message("b", "a", "response")
+            clock.return_value += proto.PEER_QUIET_MS / 1000 - 1
+            with self.assertRaises(IntercomError) as err:
+                self.db.enqueue_message("b", "a", "paused")
+            self.assertEqual(err.exception.code, "E_LOOP_PAUSED")
+            clock.return_value += 1
+            self.db.enqueue_message("b", "a", "resumed")
+            self.db.enqueue_message("b", "a", "still open")
+
+    def test_pair_reset_on_scope_change_and_prune(self):
+        self.db.max_peer_turns = 1
+        self.send("one")
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "a", "response")
+        self.register("a", scope_id="new")
+        self.register("b", scope_id="new")
+        self.db.enqueue_message("b", "a", "new scope")
+        self.db.conn.execute("DELETE FROM sessions WHERE session_id='a'")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM peer_exchanges").fetchone()[0], 0)
+
+    def test_rollback_and_unclaimed_mail_do_not_count_as_exchanges(self):
+        self.db.max_peer_turns = 1
+        self.send("rolled")
+        self.db.claim_inbox("b")
+        self.db.rollback_claim("b", ["rolled"])
+        self.db.enqueue_message("b", "a", "independent")
+        self.send("pending")
+        self.db.enqueue_message("b", "a", "also independent")
+        self.db.enqueue_message("b", "a", "open")
+
+    def test_direct_answers_count_and_cannot_open_another_wait_while_paused(self):
+        self.db.max_peer_turns = 1
+        self.send("question", expects_reply=True)
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "a", "first", reply_to="question", message_id="answer")
+        self.db.record_receipt("a", "answer", "acknowledged")
+        self.send("another", expects_reply=True)
+        with self.assertRaises(IntercomError) as blocked:
+            self.send("limit reached")
+        self.assertEqual(blocked.exception.code, "E_LOOP_PAUSED")
+        with self.assertRaises(IntercomError):
+            self.db.enqueue_message("b", "a", "compound", reply_to="another", expects_reply=True)
+        self.assertTrue(self.db.ask_is_open("another"))
+        self.db.enqueue_message("b", "a", "real answer", reply_to="another")
+        self.assertFalse(self.db.ask_is_open("another"))
+        with self.assertRaises(IntercomError) as expired:
+            self.db.enqueue_message("b", "a", "duplicate answer", reply_to="another")
+        self.assertEqual(expired.exception.code, "E_LOOP_PAUSED")
+
+    def test_mixed_relay_batch_and_rollback_preserve_direct_routes(self):
+        for sid in ("origin", "other"):
+            self.register(sid)
+        self.send("relay", hop_chain=["origin"], priority="now")
+        self.db.enqueue_message("origin", "b", "direct", message_id="direct")
+        self.db.enqueue_message("other", "b", "status", priority="later")
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "origin", "direct response")
+        self.db.rollback_claim("b", ["direct"])
+        with self.assertRaises(IntercomError) as cycle:
+            self.db.enqueue_message("b", "origin", "circular", hop_chain=[])
+        self.assertEqual(cycle.exception.code, "E_HOP_CYCLE")
+        self.db.enqueue_message("b", "other", "respond", notify_when_idle=True)
+        self.db.update_presence("other", status="idle")
+        self.db.claim_inbox("b", priorities=["later"])
+        with self.assertRaises(IntercomError) as cycle:
+            self.db.enqueue_message("b", "origin", "still circular")
+        self.assertEqual(cycle.exception.code, "E_HOP_CYCLE")
+
+    def test_held_watches_wait_for_approval_and_asks_do_not_deadlock(self):
+        self.db.update_presence("b", inbound_policy="hold")
+        self.send("held", expects_reply=True, notify_when_idle=True)
+        self.assertFalse(self.db.update_presence("b", status="idle")[1])
+        with self.assertRaises(IntercomError) as err:
+            self.db.enqueue_message("b", "a", "reverse", expects_reply=True)
+        self.assertEqual(err.exception.code, "E_MUTUAL_ASK")
+        self.db.resolve_held("b", "held", True)
+        self.assertEqual(len(self.db.update_presence("b", status="idle")[1]), 1)
+        self.assertFalse(self.db.update_presence("b", status="idle")[1])
+
+    def test_pending_asks_detect_longer_cycles_and_ignore_closed_edges(self):
+        self.register("c")
+        self.send("question", expects_reply=True)
+        self.db.enqueue_message("b", "c", "second", expects_reply=True)
+        with self.assertRaises(IntercomError) as err:
+            self.db.enqueue_message("c", "a", "third", expects_reply=True)
+        self.assertEqual(err.exception.code, "E_MUTUAL_ASK")
+        self.db.cancel_ask("a", "question")
+        self.db.enqueue_message("c", "a", "ok", expects_reply=True)
+
+    def test_peer_scope_change_removes_stale_reply_hint(self):
+        self.send("question", expects_reply=True)
+        self.register("a", scope_id="unreachable")
+        self.assertFalse(self.db.claim_inbox("b")[0]["expects_reply"])
+
+    def test_expired_question_remains_readable_without_a_waiting_hint(self):
+        self.send("expired", expects_reply=True)
+        self.assertTrue(self.db.peek_inbox("b")[0]["expects_reply"])
+        self.db.conn.execute("UPDATE ask_edges SET expires_at_ms=0")
+        self.assertFalse(self.db.peek_inbox("b")[0]["expects_reply"])
+        self.assertFalse(self.db.claim_inbox("b")[0]["expects_reply"])
+        self.assertTrue(self.db.get_message("expired")["expects_reply"])
+
     def test_visibility_precedes_limit_and_count(self):
         self.send("old", priority="now")
         self.send("old-2", priority="now", expects_reply=True)

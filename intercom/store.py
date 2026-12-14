@@ -54,6 +54,30 @@ CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd);
 CREATE INDEX IF NOT EXISTS idx_sessions_ref ON sessions(ref COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_live_peer_pid ON sessions(peer_uid, pid) WHERE status != 'disconnected';
 
+CREATE TABLE IF NOT EXISTS peer_exchanges (
+    sender TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    turns INTEGER NOT NULL,
+    last_receipt INTEGER NOT NULL,
+    last_send_ms INTEGER NOT NULL,
+    PRIMARY KEY (sender, peer)
+);
+CREATE INDEX IF NOT EXISTS idx_peer_exchanges_peer ON peer_exchanges(peer);
+CREATE TRIGGER IF NOT EXISTS reset_peer_exchanges
+AFTER UPDATE OF human_turn_seq, scope_id, privacy_fence ON sessions
+WHEN NEW.human_turn_seq != OLD.human_turn_seq OR NEW.scope_id IS NOT OLD.scope_id
+     OR NEW.privacy_fence IS NOT OLD.privacy_fence
+BEGIN
+    DELETE FROM peer_exchanges WHERE sender=OLD.session_id OR peer=OLD.session_id;
+    UPDATE sessions SET exchange_reset_receipt=COALESCE((SELECT MAX(id) FROM receipts), 0)
+    WHERE session_id=NEW.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS forget_peer_exchanges
+AFTER DELETE ON sessions
+BEGIN
+    DELETE FROM peer_exchanges WHERE sender=OLD.session_id OR peer=OLD.session_id;
+END;
+
 CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT PRIMARY KEY,
     from_session TEXT NOT NULL,
@@ -147,9 +171,12 @@ CREATE TABLE IF NOT EXISTS receipts (
 
 CREATE INDEX IF NOT EXISTS idx_receipts_msg ON receipts(message_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_receipts_time ON receipts(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_delivery_receipts ON receipts(session_id, id)
+    WHERE status IN ('injected','acknowledged');
 """
 
 _MIGRATION_COLUMNS = (
+    ("exchange_reset_receipt", "INTEGER NOT NULL DEFAULT 0"),
     ("workspace_paths_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("session_token", "TEXT"),
     ("last_claimed_hop_chain_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -208,6 +235,7 @@ def _row_to_session(row: sqlite3.Row, include_token: bool = False) -> Dict[str, 
     tok = d.pop("session_token", None)
     if include_token and tok:
         d["session_token"] = tok
+    d.pop("exchange_reset_receipt", None)
     d["connected"] = bool(d.get("connected"))
     d["loop_paused"] = bool(d.get("loop_paused"))
     return d
@@ -283,6 +311,12 @@ class IntercomStore:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA_SQL)
         self._run_migrations()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claim_history ON messages(to_session, claim_turn, abs(claim_batch) DESC) "
+            "WHERE claim_batch IS NOT NULL"
+        )
+        # Older brokers persisted a session-wide pause, even across restarts.
+        self.conn.execute("UPDATE sessions SET loop_paused=0 WHERE loop_paused!=0")
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pending_delivery ON messages(pending_delivery) "
             "WHERE pending_delivery IS NOT NULL"
@@ -733,7 +767,7 @@ class IntercomStore:
                     JOIN sessions s ON s.session_id = w.target_session
                     JOIN sessions watcher ON watcher.session_id = w.watcher_session
                     WHERE w.target_session = ? AND w.fired_at_ms IS NULL
-                      AND m.state NOT IN ('cancelled','superseded','expired','refused')
+                      AND m.state NOT IN ('held','cancelled','superseded','expired','refused')
                       AND m.expires_at_ms > ? AND m.cancel_requested = 0
                       AND m.sender_fence IS s.privacy_fence AND m.sender_scope IS s.scope_id
                       AND m.sender_fence IS watcher.privacy_fence AND m.sender_scope IS watcher.scope_id
@@ -977,16 +1011,94 @@ class IntercomStore:
         try:
             yield
             self._commit()
-        except Exception as exc:
-            if isinstance(exc, IntercomError) and exc.code == "E_LOOP_PAUSED":
-                try:
-                    self._commit()
-                except Exception:
-                    self._rollback()
-                    raise
-            else:
-                self._rollback()
+        except Exception:
+            self._rollback()
             raise
+
+    def _record_exchange(
+        self, sender: sqlite3.Row, peer: sqlite3.Row, ts: int, receipt_id: int,
+        answering: bool, watches_idle: bool,
+    ) -> None:
+        sid, dest = sender["session_id"], peer["session_id"]
+        since = max(sender["started_at_ms"], peer["started_at_ms"])
+        previous = self.conn.execute(
+            "SELECT turns, last_receipt FROM peer_exchanges WHERE sender=? AND peer=? AND last_send_ms>?",
+            (sid, dest, ts - proto.PEER_QUIET_MS),
+        ).fetchone()
+        turns, after = previous if previous else (0, 0)
+        after = max(after, sender["exchange_reset_receipt"], peer["exchange_reset_receipt"])
+        if turns >= self.max_peer_turns and not answering:
+            raise IntercomError(
+                "E_LOOP_PAUSED",
+                f"Paused after {self.max_peer_turns} autonomous returns to {peer['ref']}. "
+                "A human prompt in either session or 30 minutes of quiet resumes this exchange. "
+                "Other peers and answers to open questions remain available.",
+            )
+
+        # Receipt IDs order same-millisecond sends. An ask answer can arrive by direct ACK
+        # without an inbox claim. Count a new delivery once, even across a burst of sends.
+        received = self.conn.execute(
+            """
+            SELECT 1 FROM receipts r JOIN messages m ON m.message_id=r.message_id
+            WHERE r.id>? AND r.created_at_ms>=? AND r.created_at_ms>? AND r.session_id=?
+              AND r.status IN ('injected','acknowledged') AND m.from_session=? AND m.to_session=?
+              AND m.sender_fence IS ? AND m.sender_scope IS ?
+              AND m.state IN ('injected','acknowledged') AND m.pending_delivery IS NULL
+              AND (r.status='injected' OR (r.status='acknowledged' AND m.injected_at_ms IS NULL))
+              AND (m.hop_chain_json!='[]' OR ?)
+            LIMIT 1
+            """,
+            (after, since, ts - proto.PEER_QUIET_MS, sid, dest, sid, sender["privacy_fence"], sender["scope_id"], watches_idle),
+        ).fetchone()
+        self.conn.execute(
+            """INSERT OR REPLACE INTO peer_exchanges(sender, peer, turns, last_receipt, last_send_ms)
+               VALUES (?, ?, ?, ?, ?)""",
+            (sid, dest, turns + int(received is not None), receipt_id, ts),
+        )
+
+    def delivery_message(self, row: sqlite3.Row) -> Dict[str, Any]:
+        msg = _row_to_message(row)
+        if msg["expects_reply"]:
+            msg["expects_reply"] = self.ask_is_open(msg["message_id"])
+        return msg
+
+    def ask_is_open(self, message_id: str) -> bool:
+        return self.conn.execute(
+            """SELECT 1 FROM ask_edges a JOIN messages m ON a.message_id=m.message_id
+               JOIN sessions s ON s.session_id=a.from_session
+               JOIN sessions t ON t.session_id=a.to_session
+               WHERE a.message_id=? AND a.status='open' AND a.expires_at_ms>?
+                 AND m.sender_fence IS s.privacy_fence AND m.sender_scope IS s.scope_id
+                 AND m.sender_fence IS t.privacy_fence AND m.sender_scope IS t.scope_id""",
+            (message_id, proto.now_ms()),
+        ).fetchone() is not None
+
+    def _inherited_chain(self, sender: Dict[str, Any], dest: str) -> List[str]:
+        chain = sender["last_claimed_hop_chain"]
+        if not chain or chain[-1] == dest:
+            return []
+        if len(chain) == 1:
+            return list(chain)
+
+        # One claim may combine direct requests with relays from other peers.
+        rows = self.conn.execute(
+            """SELECT claim_batch, hop_chain_json FROM messages
+               WHERE to_session=? AND claim_turn=? AND claim_batch IS NOT NULL
+                 AND claimed_at_ms>=? AND sender_fence IS ? AND sender_scope IS ?
+                 AND hop_chain_json!='[]'
+               ORDER BY abs(claim_batch) DESC LIMIT 50""",
+            (sender["session_id"], sender["human_turn_seq"], sender["started_at_ms"],
+             sender["privacy_fence"], sender["scope_id"]),
+        ).fetchall()
+        for row in rows:
+            if row["claim_batch"] != rows[0]["claim_batch"]:
+                break
+            path = json.loads(row["hop_chain_json"])
+            if path[-1] == dest:
+                return []
+            if dest in path:
+                chain = path
+        return list(chain)
 
     def enqueue_message(
         self,
@@ -1140,71 +1252,44 @@ class IntercomStore:
                     f"Target session {target.get('name') or to_session} refuses inbound cross-session messages.",
                 )
 
-            # 4. Autonomous loop-breaker check (only verified open ask replies are exempt, up to hard cap)
-            if sender and not bypass_loop_breaker:
-                turns = int(sender["peer_turns_since_human"])
-                hard_reply_cap = self.max_peer_turns * 2
-                if is_valid_open_reply:
-                    if turns >= hard_reply_cap:
-                        self.conn.execute(
-                            "UPDATE sessions SET loop_paused = 1 WHERE session_id = ?",
-                            (from_session,),
-                        )
-                        raise IntercomError(
-                            "E_LOOP_PAUSED",
-                            f"Autonomous reply hard cap ({hard_reply_cap} peer turns without human input) reached. "
-                            "Paused until your user's next message in this session.",
-                        )
-                elif sender["loop_paused"] or turns >= self.max_peer_turns:
-                    self.conn.execute(
-                        "UPDATE sessions SET loop_paused = 1 WHERE session_id = ?",
-                        (from_session,),
-                    )
-                    raise IntercomError(
-                        "E_LOOP_PAUSED",
-                        f"Autonomous peer-send budget ({self.max_peer_turns} peer turns without human input) reached. "
-                        "Paused until your user's next message in this session.",
-                    )
-
-            # 5. Ask & mutual-ask deadlock prevention
             if expects_reply:
                 if target["status"] == "disconnected":
                     raise IntercomError(
                         "E_TARGET_DISCONNECTED",
                         "Cannot ask a disconnected session; use send to queue in mailbox.",
                     )
-                mutual = self.conn.execute(
+                cycle = self.conn.execute(
                     """
-                    SELECT a.message_id FROM ask_edges a JOIN messages m ON a.message_id = m.message_id
-                    WHERE a.from_session = ? AND a.to_session = ? AND a.status = 'open' AND a.expires_at_ms > ?
-                      AND m.sender_fence IS ? AND m.sender_scope IS ?
-                      AND m.state IN ('queued','socket_delivered','injected','acknowledged')
-                    LIMIT 1
+                    WITH RECURSIVE waiting_for(sid) AS (
+                        VALUES (?)
+                        UNION
+                        SELECT a.to_session FROM waiting_for w
+                        JOIN ask_edges a ON a.from_session=w.sid
+                        JOIN messages m ON m.message_id=a.message_id
+                        JOIN sessions s ON s.session_id=a.from_session
+                        JOIN sessions t ON t.session_id=a.to_session
+                        WHERE a.status='open' AND a.expires_at_ms>?
+                          AND m.state IN ('held','queued','socket_delivered','injected','acknowledged')
+                          AND m.sender_fence IS ? AND m.sender_scope IS ?
+                          AND s.privacy_fence IS m.sender_fence AND s.scope_id IS m.sender_scope
+                          AND t.privacy_fence IS m.sender_fence AND t.scope_id IS m.sender_scope
+                    )
+                    SELECT 1 FROM waiting_for WHERE sid=? LIMIT 1
                     """,
-                    (to_session, from_session, ts, sender_fence, sender_scope),
+                    (to_session, ts, sender_fence, sender_scope, from_session),
                 ).fetchone()
-                if mutual is not None:
+                if cycle and from_session != to_session:
                     raise IntercomError(
                         "E_MUTUAL_ASK",
-                        f"Mutual ask deadlock prevented: {to_session} already has open ask {mutual['message_id']} waiting on you. Reply to it instead.",
+                        "This question would create a cycle of waiting sessions. "
+                        "Answer outstanding questions or send a message without waiting.",
                     )
 
-            # 6. Hop-chain cycle & depth check.
-            # Explicit hop_chain is enforced strictly. Auto-inherited hop_chain catches
-            # 3+-party relay cycles (A -> B -> C -> A) and excessive relay depth while
-            # letting direct 2-party async replies back to the immediate sender proceed
-            # under the autonomous loop-breaker (step 4).
-            if hop_chain is not None:
-                chain: List[str] = [str(x) for x in hop_chain if x]
-            elif sender and sender.get("last_claimed_hop_chain") and not is_valid_open_reply:
-                inherited = [str(x) for x in sender["last_claimed_hop_chain"] if x]
-                if inherited and inherited[-1] == to_session:
-                    chain = []
-                else:
-                    chain = inherited
-            else:
-                chain = []
-            if not chain or chain[-1] != from_session:
+            chain = [str(x).strip() for x in (hop_chain or ()) if x and str(x).strip()]
+            if not chain and not is_valid_open_reply and not bypass_loop_breaker:
+                chain = self._inherited_chain(sender, to_session)
+            # Only broker-generated idle notices have no relay path.
+            if not bypass_loop_breaker and (not chain or chain[-1] != from_session):
                 chain.append(from_session)
             if to_session in chain:
                 raise IntercomError(
@@ -1217,7 +1302,7 @@ class IntercomStore:
                     f"Hop-chain exceeded maximum depth ({proto.MAX_HOP_DEPTH}).",
                 )
 
-            # 7. Duplicate suppression (consecutive identical message within 10s)
+            # Duplicate suppression (consecutive identical message within 10s)
             dup = self.conn.execute(
                 """
                 SELECT message_id FROM messages
@@ -1240,7 +1325,7 @@ class IntercomStore:
                     (effective_reply_to,),
                 )
 
-            # 8. Supersedes handling (only same sender -> target; settle open ask_edges transactionally)
+            # Supersedes handling (only same sender -> target; settle open ask_edges transactionally)
             superseded_matched = False
             if supersedes:
                 cur_sup = self.conn.execute(
@@ -1255,7 +1340,7 @@ class IntercomStore:
                 )
                 superseded_matched = cur_sup.rowcount > 0
 
-            # 9. Initial state (valid open-ask replies bypass hold so ask() doesn't hang)
+            # Initial state (valid open-ask replies bypass hold so ask() doesn't hang)
             init_state = (
                 "held"
                 if (target["inbound_policy"] == "hold" and not is_valid_open_reply)
@@ -1304,10 +1389,14 @@ class IntercomStore:
                     sender_scope,
                 ),
             )
-            self.conn.execute(
+            initial = self.conn.execute(
                 "INSERT INTO receipts (message_id, session_id, status, detail, created_at_ms) VALUES (?, ?, ?, ?, ?)",
                 (msg_id, to_session, init_state, None, ts),
             )
+            if not bypass_loop_breaker and init_state != "held":
+                self._record_exchange(
+                    sender_row, target_row, ts, initial.lastrowid, is_valid_open_reply and not expects_reply, notify_when_idle,
+                )
 
             if expects_reply:
                 clamped_timeout = max(1_000, min(int(ask_timeout_ms), proto.MAX_ASK_TIMEOUT_MS))
@@ -1361,6 +1450,7 @@ class IntercomStore:
         mark_peer_turn: bool = True,
         max_total_bytes: int = proto.MAX_CLAIM_RESPONSE_BYTES,
         pending_delivery: Optional[str] = None,
+        wake_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Claim the eligible prefix in priority order within the wire budget."""
         prios = [p for p in priorities if p in proto.VALID_PRIORITIES]
@@ -1372,6 +1462,8 @@ class IntercomStore:
             AND claimed_at_ms IS NULL AND cancel_requested = 0
             AND expires_at_ms > ? AND priority IN ({','.join('?' for _ in prios)})
         """
+        if wake_only:
+            where += " AND no_wake=0"
         if message_ids is not None:
             ids = [str(m) for m in message_ids if m]
             where += f" AND message_id IN ({','.join('?' for _ in ids)})" if ids else " AND 0"
@@ -1414,9 +1506,9 @@ class IntercomStore:
             )
             selected: List[Dict[str, Any]] = []
             budget_used = 4096
-            latest_chain = "[]"
+            latest_chain: List[str] = []
             for row in rows:
-                msg = _row_to_message(row)
+                msg = self.delivery_message(row)
                 msg.update(state="injected", claimed_by=claimer, claimed_at_ms=ts, injected_at_ms=ts)
                 # Account for JSON escapes and all metadata, including attachments.
                 cost = _wire_size(msg) + _wire_size(proto.format_inbound_message(msg)) + 64
@@ -1424,7 +1516,8 @@ class IntercomStore:
                     break
                 selected.append(msg)
                 budget_used += cost
-                latest_chain = row["hop_chain_json"] or "[]"
+                if len(msg["hop_chain"]) >= len(latest_chain):
+                    latest_chain = msg["hop_chain"]
             rows.close()
             if not selected:
                 self._commit()
@@ -1452,10 +1545,10 @@ class IntercomStore:
                 """
                 UPDATE sessions
                 SET peer_turns_since_human = peer_turns_since_human + ?,
-                    last_claimed_hop_chain_json = ?, last_seen_ms = ?
+                    last_claimed_hop_chain_json = COALESCE(?, last_claimed_hop_chain_json), last_seen_ms = ?
                 WHERE session_id = ?
                 """,
-                (int(mark_peer_turn), latest_chain, ts, session_id),
+                (int(mark_peer_turn), json.dumps(latest_chain) if latest_chain else None, ts, session_id),
             )
             self._commit()
             return selected
@@ -1581,9 +1674,11 @@ class IntercomStore:
                     (session_id, sess["human_turn_seq"], sess["started_at_ms"]),
                 ).fetchall()
                 batches.difference_update(r["claim_batch"] for r in remaining)
-                chain = next((r["hop_chain_json"] for r in remaining
-                              if r["sender_fence"] == sess["privacy_fence"]
-                              and r["sender_scope"] == sess["scope_id"]), "[]")
+                visible = [r for r in remaining if r["sender_fence"] == sess["privacy_fence"]
+                           and r["sender_scope"] == sess["scope_id"] and r["hop_chain_json"] != "[]"]
+                chain = max((r["hop_chain_json"] for r in visible
+                             if r["claim_batch"] == visible[0]["claim_batch"]),
+                            key=lambda value: len(json.loads(value)), default="[]")
                 self.conn.execute(
                     """
                     UPDATE sessions SET peer_turns_since_human = MAX(0, peer_turns_since_human - ?),
@@ -1606,6 +1701,7 @@ class IntercomStore:
         queued_only: bool = False,
         wake_only: bool = False,
         priorities: Optional[Sequence[str]] = None,
+        undispatched_only: bool = False,
     ) -> List[Dict[str, Any]]:
         states = ["queued"]
         if not queued_only:
@@ -1622,6 +1718,8 @@ class IntercomStore:
             params.extend(prios)
         if wake_only:
             filters += " AND m.no_wake = 0"
+        if undispatched_only:
+            filters += " AND m.wake_dispatched_at_ms IS NULL"
         rows = self.conn.execute(
             f"""
             SELECT {'m.message_id, m.priority' if wake_only else 'm.*'}
@@ -1644,7 +1742,7 @@ class IntercomStore:
             if row["state"] == "held":
                 msg = proto.format_held_metadata(dict(row))
             else:
-                msg = _row_to_message(row)
+                msg = self.delivery_message(row)
             # Stop fetching large rows once even their bodies exceed the frame budget.
             body_bytes += len(msg["text"].encode("utf-8"))
             if msg.get("attachments") is not None:
@@ -1823,7 +1921,7 @@ class IntercomStore:
                 "SELECT * FROM messages WHERE message_id = ?", (message_id,)
             ).fetchone()
             self._commit()
-            return _row_to_message(updated)
+            return self.delivery_message(updated)
         except Exception:
             self._rollback()
             raise
@@ -1990,6 +2088,7 @@ class IntercomStore:
                 (ts - proto.MAILBOX_TTL_MS,),
             )
 
+            self.conn.execute("DELETE FROM peer_exchanges WHERE last_send_ms<=?", (ts - proto.PEER_QUIET_MS,))
             prune_cutoff = ts - proto.PRUNE_RETENTION_MS
             for sql in (
                 "DELETE FROM receipts WHERE created_at_ms < ?",

@@ -61,6 +61,12 @@ class ProtocolTests(unittest.TestCase):
             self.assertNotIn(marker, lead + hint)
         self.assertTrue(proto.is_peer_wake_text(lead))
 
+    def test_peer_guard_configuration(self):
+        for value, expected in (("", 256), ("bad", 256), ("0", 256), ("-1", 256), ("512", 512)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"LLM_INTERCOM_MAX_PEER_TURNS": value}):
+                settings = runpy.run_path(proto.__file__)
+                self.assertEqual(settings["MAX_PEER_TURNS_WITHOUT_HUMAN"], expected)
+
     def test_spawn_environment_excludes_session_and_unknown_settings(self):
         src = {"PATH": "/bin", "LLM_INTERCOM_SOCKET": "custom",
                "LLM_INTERCOM_SESSION_TOKEN": "test", "LLM_INTERCOM_SESSION_ID": "test",

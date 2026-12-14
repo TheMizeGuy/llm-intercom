@@ -406,6 +406,7 @@ class IntercomClient:
         message_ids: Optional[Sequence[str]] = None,
         timeout: Optional[float] = None,
         session_token: Optional[str] = None,
+        wake_only: bool = False,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "session_id": session_id,
@@ -414,6 +415,8 @@ class IntercomClient:
             "max_count": max_count,
             "format_mode": format_mode,
         }
+        if wake_only:
+            payload["wake_only"] = True
         if message_ids is not None:
             payload["message_ids"] = list(message_ids)
         if session_token:

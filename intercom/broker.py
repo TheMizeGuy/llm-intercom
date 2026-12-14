@@ -1105,19 +1105,23 @@ class IntercomBroker:
                 if self.store is None or self._shutting_down:
                     return
                 target = self.store.get_session(sid)
-                if not target or target["harness"] != "codex" or target["status"] != "idle":
+                if (not target or target["harness"] != "codex" or target["status"] != "idle"
+                        or not proto.is_pid_alive(target["pid"])):
                     return
-                mail = self.store.peek_inbox(sid, queued_only=True, wake_only=True)
+                mail = self.store.peek_inbox(sid, queued_only=True, wake_only=True, undispatched_only=True)
                 if not mail:
                     return
+                before = self.store.conn.execute("SELECT COALESCE(MAX(id), 0) FROM receipts").fetchone()[0]
                 ok = await self._run_codex_wake(target, len(mail), mail[0]["priority"])
                 self._codex_last_wake_mono[sid] = time.monotonic()
                 if ok:
-                    ids = [m["message_id"] for m in mail]
+                    # A single wake can claim less than a page when bodies are large.
                     self.store.conn.execute(
-                        f"""UPDATE messages SET wake_dispatched_at_ms=?
-                            WHERE state='queued' AND message_id IN ({','.join('?' for _ in ids)})""",
-                        [proto.now_ms(), *ids],
+                        """UPDATE messages SET wake_dispatched_at_ms=?
+                           WHERE state='queued' AND message_id=?
+                             AND EXISTS (SELECT 1 FROM sessions WHERE session_id=? AND endpoint_epoch=?)
+                             AND NOT EXISTS (SELECT 1 FROM receipts WHERE id>? AND session_id=? AND status='injected')""",
+                        (proto.now_ms(), mail[0]["message_id"], sid, target["endpoint_epoch"], before, sid),
                     )
                 if not ok and not retry:
                     self._codex_pending.add(sid)
@@ -1637,6 +1641,13 @@ class IntercomBroker:
         )
         self._check_ask_membership(sess)
         self._sync_subscriber(sess, active_sub_sid)
+        if (sess["harness"] == "codex" and current
+                and (current["status"] == "disconnected" or current["pid"] != sess["pid"])):
+            self.store.conn.execute(
+                """UPDATE messages SET wake_dispatched_at_ms=NULL
+                   WHERE to_session=? AND state='queued' AND claimed_at_ms IS NULL
+                     AND wake_dispatched_at_ms IS NOT NULL""", (session_id,),
+            )
         if sess["harness"] == "codex" and sess["status"] == "idle":
             self._resume_codex_mail(session_id)
         event = "session_left" if sess["status"] == "disconnected" else "session_joined"
@@ -2025,9 +2036,12 @@ class IntercomBroker:
         return out
 
     async def _write_answer(self, writer: asyncio.StreamWriter, req_id: Any, result: Dict[str, Any]) -> bool:
-        if not self._write_native(writer, {"id": req_id, "ok": True, **result}):
-            raise IntercomError("E_FRAME_TOO_LARGE", "Cannot send ask response")
+        low, high = writer.transport.get_write_buffer_limits()
         try:
+            # drain() may otherwise return with the tail of the answer still buffered.
+            writer.transport.set_write_buffer_limits(high=0)
+            if not self._write_native(writer, {"id": req_id, "ok": True, **result}):
+                raise IntercomError("E_FRAME_TOO_LARGE", "Cannot send ask response")
             await asyncio.wait_for(writer.drain(), timeout=5.0)
             return True
         except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
@@ -2035,6 +2049,8 @@ class IntercomBroker:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return False
+        finally:
+            writer.transport.set_write_buffer_limits(high=high, low=low)
 
     async def _op_ask(
         self,
@@ -2144,11 +2160,13 @@ class IntercomBroker:
                                 pass
                     finally:
                         if reserve and self.store:
-                            self.store.conn.execute(
+                            released = self.store.conn.execute(
                                 """UPDATE messages SET claimed_by=NULL, claimed_at_ms=NULL
                                    WHERE message_id=? AND claimed_by='ask-rpc'
                                    AND state IN ('queued','socket_delivered')""", (mid,),
                             )
+                            if released.rowcount:
+                                self._resume_codex_mail(from_session)
                     return None
                 if target_sess["status"] == "disconnected":
                     raise IntercomError("E_TARGET_DISCONNECTED", "Replying session disconnected",
@@ -2163,7 +2181,6 @@ class IntercomBroker:
                     raise IntercomError(
                         "E_ASK_TIMEOUT",
                         f"Ask {ask_msg_id} already expired without a reply",
-                        retryable=True,
                         extra={"ask_message_id": ask_msg_id},
                     )
                 wait_timeout_ms = min(timeout_ms, int(edge["expires_at_ms"]) - now)
@@ -2242,7 +2259,7 @@ class IntercomBroker:
             raise IntercomError(
                 "E_ASK_TIMEOUT",
                 f"Timed out after {wait_timeout_ms}ms waiting for reply to {ask_msg_id}",
-                retryable=True,
+                retryable=pa.has_active_waiters() and pa.expires_at_ms > proto.now_ms(),
                 extra={"ask_message_id": ask_msg_id},
             )
         except asyncio.CancelledError:
@@ -2420,6 +2437,7 @@ class IntercomBroker:
             message_ids=message_ids,
             max_total_bytes=proto.MAX_CLAIM_RESPONSE_BYTES,
             pending_delivery=delivery_id,
+            wake_only=bool(req.get("wake_only")),
         )
         claimed_ids = [m["message_id"] for m in msgs]
 
@@ -2459,10 +2477,12 @@ class IntercomBroker:
             if writing:
                 writer.transport.abort()
             if claimed_ids and self.store is not None:
-                self.store.rollback_claim(
+                rolled_back = self.store.rollback_claim(
                     session_id=session_id, message_ids=claimed_ids,
                     expected_claimer=claimer, detail="claim response failed",
                 )
+                if rolled_back:
+                    self._resume_codex_mail(session_id)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             if writing:
@@ -2471,6 +2491,13 @@ class IntercomBroker:
 
         if claimed_ids and self.store:
             self.store.finish_delivery(delivery_id)
+            if claimer in ("codex-user-prompt", "codex-post-tool", "codex-stop"):
+                # Newer priority mail may have filled the claim triggered by an older pointer.
+                self.store.conn.execute(
+                    """UPDATE messages SET wake_dispatched_at_ms=NULL
+                       WHERE to_session=? AND state='queued' AND claimed_at_ms IS NULL
+                         AND wake_dispatched_at_ms IS NOT NULL""", (session_id,),
+                )
         for m in msgs:
             self._notify_sender_status(
                 m, "injected", detail=claimer, receiver_session_id=session_id
@@ -2553,7 +2580,7 @@ class IntercomBroker:
         recent: List[Dict[str, Any]] = []
         remaining = proto.MAX_FRAME_BYTES - CLAIM_FRAME_HEADROOM_BYTES
         for row in rows:
-            msg = intercom_store._row_to_message(row)
+            msg = self.store.delivery_message(row)
             if brief:
                 return {"notice": proto.delivery_notice([msg])}
             size = len(proto.encode_ndjson(msg))
@@ -2605,14 +2632,14 @@ class IntercomBroker:
             result = {"messages": visible_msgs, "unread_count": unread}
             if wake_only and req.get("wake_source") and len(visible_msgs) == 1:
                 source = self.store.conn.execute(
-                    "SELECT from_harness, from_session, expects_reply FROM messages WHERE message_id=?",
+                    "SELECT from_harness, from_session FROM messages WHERE message_id=?",
                     (visible_msgs[0]["message_id"],),
                 ).fetchone()
                 if source:
                     result["wake_source"] = {
                         "harness": source["from_harness"],
                         "ref": proto.session_ref(source["from_session"]),
-                        "expects_reply": bool(source["expects_reply"]),
+                        "expects_reply": self.store.ask_is_open(visible_msgs[0]["message_id"]),
                     }
             return result
         harness = req.get("harness")
@@ -2662,6 +2689,7 @@ class IntercomBroker:
             else:
                 delivery, receipt_status = ("queued", "queued")
             msg = self.store.get_message(message_id) or msg
+            msg["expects_reply"] = self.store.ask_is_open(message_id)
             self._notify_sender_status(
                 msg,
                 receipt_status,
@@ -2825,7 +2853,7 @@ class IntercomBroker:
                 cursor_prio_rank = int(row["prio_rank"])
                 cursor_created_ms = int(row["created_at_ms"])
                 cursor_rowid = int(row["delivery_rowid"])
-                m = intercom_store._row_to_message(row)
+                m = self.store.delivery_message(row)
                 m.pop("prio_rank", None)
                 m.pop("delivery_rowid", None)
 
@@ -3034,6 +3062,10 @@ class IntercomBroker:
                     "dir_mode": _file_mode(os.path.dirname(self.native_socket_path)),
                     "listening": self.native_server is not None,
                 },
+            },
+            "loop_guard": {
+                "max_returns_per_peer": self.store.max_peer_turns,
+                "peer_quiet_ms": proto.PEER_QUIET_MS,
             },
             "runtime": {
                 "native_subscribers": len(self.native_subscribers),
