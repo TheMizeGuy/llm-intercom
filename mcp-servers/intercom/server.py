@@ -61,6 +61,8 @@ MAX_ASK_TIMEOUT_S = 600.0
 DEFAULT_ASK_TIMEOUT_S = 120.0
 MAX_INBOX_WAIT_S = 60.0
 INBOX_POLL_INTERVAL_S = 0.25
+# Leave half the shared broker PID refill for foreground requests.
+INBOX_POLL_SPACING_S = 2.0 / proto.RATE_LIMIT_PER_SEC
 MAX_ACTIVE_TOOLS = 64
 MAX_WAITING_TOOLS = MAX_ACTIVE_TOOLS // 2
 
@@ -424,8 +426,13 @@ def _parse_number(
     return float(max(min_val, min(max_val, val)))
 
 
-def _format_client_error(exc: iclient.IntercomClientError) -> str:
+def _format_client_error(exc: iclient.IntercomClientError | iclient.BrokerUnavailableError) -> str:
+    if isinstance(exc, iclient.BrokerUnavailableError):
+        return f"[E_BROKER_UNAVAILABLE] {exc}"
     msg = f"[{exc.code}] {exc.message}"
+    ask_id = exc.payload.get("ask_message_id")
+    if isinstance(ask_id, str) and ask_id not in exc.message:
+        msg += f" (ask_message_id={ask_id})"
     matches = exc.payload.get("matches")
     if isinstance(matches, list) and matches:
         joined = ", ".join(str(m) for m in matches)
@@ -435,6 +442,21 @@ def _format_client_error(exc: iclient.IntercomClientError) -> str:
     if isinstance(holder, dict) and holder.get("pid"):
         msg += f" (held by pid={holder.get('pid')}, harness={holder.get('harness') or 'unknown'})"
     return proto.sanitize_attr("".join(c if c.isprintable() else " " for c in msg), None)
+
+
+def _outbound_error(
+    exc: iclient.IntercomClientError | iclient.BrokerUnavailableError,
+    ident: ResolvedIdentity,
+    message_id: Optional[str],
+) -> Dict[str, Any]:
+    text = _format_client_error(exc)
+    if ident.ephemeral:
+        text += f"\nfrom_session={ident.session_id} (ephemeral sender). Reuse this from_session on follow-up calls."
+        if message_id and (isinstance(exc, iclient.BrokerUnavailableError) or exc.payload.get("retryable")):
+            text += " For a retry, keep the original message_id and request unchanged."
+        elif isinstance(exc, iclient.BrokerUnavailableError):
+            text += " Delivery is uncertain without a message_id. Check before resending."
+    return tool_err(text)
 
 
 def _is_valid_jsonrpc_id(req_id: Any) -> bool:
@@ -459,6 +481,9 @@ class IntercomMCPServer:
         self._socket_path_override = socket_path
         self._auto_start_override = auto_start
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
+        self._poll_condition = threading.Condition()
+        self._poll_queue: List[object] = []
+        self._next_poll = 0.0
 
     def _socket_path(self) -> str:
         if self._socket_path_override:
@@ -894,19 +919,22 @@ class IntercomMCPServer:
 
         if cancel_event.is_set():
             return tool_err("[E_CANCELLED] Request cancelled by caller")
-        resp = client.send(
-            from_session=ident.session_id,
-            to=to,
-            message=message,
-            summary=summary,
-            priority=priority,
-            notify_when_idle=notify_when_idle,
-            no_wake=no_wake,
-            reply_to=reply_to,
-            supersedes=supersedes,
-            message_id=message_id,
-            **extra,
-        )
+        try:
+            resp = client.send(
+                from_session=ident.session_id,
+                to=to,
+                message=message,
+                summary=summary,
+                priority=priority,
+                notify_when_idle=notify_when_idle,
+                no_wake=no_wake,
+                reply_to=reply_to,
+                supersedes=supersedes,
+                message_id=message_id,
+                **extra,
+            )
+        except (iclient.IntercomClientError, iclient.BrokerUnavailableError) as exc:
+            return _outbound_error(exc, ident, message_id)
 
         target_info = resp.get("target") if isinstance(resp.get("target"), dict) else {}
         to_session = str(resp.get("to_session") or target_info.get("session_id") or "")
@@ -1005,12 +1033,8 @@ class IntercomMCPServer:
                 cancel_event=cancel_event,
                 **ask_extra,
             )
-        except iclient.IntercomClientError as exc:
-            err_text = _format_client_error(exc)
-            if ident.ephemeral:
-                from_ref = proto.session_ref(ident.session_id)
-                err_text += f"\nfrom_session={ident.session_id} [{from_ref}] (ephemeral session registered for {ident.cwd})"
-            return tool_err(err_text)
+        except (iclient.IntercomClientError, iclient.BrokerUnavailableError) as exc:
+            return _outbound_error(exc, ident, message_id)
 
         reply_obj = resp.get("reply") or resp.get("reply_message") or resp.get("message")
         ask_id = str(resp.get("ask_message_id") or resp.get("message_id") or "")
@@ -1048,6 +1072,32 @@ class IntercomMCPServer:
         if header_parts:
             return tool_ok("\n".join(header_parts) + "\n" + framed)
         return tool_ok(framed)
+
+    def _wait_for_poll(self, cancel_event: threading.Event, deadline: float, interval: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or cancel_event.wait(min(interval, remaining)):
+            return False
+
+        # Queue only repeat claims. Cancelled waits leave no future slots reserved.
+        ticket = object()
+        with self._poll_condition:
+            self._poll_queue.append(ticket)
+            try:
+                while not cancel_event.is_set():
+                    now = time.monotonic()
+                    delay = deadline - now
+                    if delay <= 0:
+                        break
+                    if self._poll_queue[0] is ticket:
+                        if self._next_poll <= now:
+                            self._next_poll = now + INBOX_POLL_SPACING_S
+                            return True
+                        delay = min(delay, self._next_poll - now)
+                    self._poll_condition.wait(min(delay, 0.1))
+            finally:
+                self._poll_queue.remove(ticket)
+                self._poll_condition.notify_all()
+        return False
 
     def handle_check_inbox(
         self,
@@ -1105,6 +1155,7 @@ class IntercomMCPServer:
             deadline = time.monotonic() + wait_seconds
             interval = INBOX_POLL_INTERVAL_S
             while not cancel_event.is_set():
+                throttled = None
                 try:
                     resp = client.claim_inbox(
                         session_id=sid,
@@ -1115,15 +1166,19 @@ class IntercomMCPServer:
                         session_token=ident.session_token,
                     )
                 except iclient.IntercomClientError as exc:
-                    if exc.code != "E_RATE_LIMITED" or time.monotonic() >= deadline:
+                    if exc.code != "E_RATE_LIMITED":
                         raise
+                    throttled = exc
                 else:
                     messages = resp.get("messages") or []
                     if messages:
                         break
-                    if time.monotonic() >= deadline:
-                        return tool_ok("(inbox empty)")
-                cancel_event.wait(min(interval, max(0.0, deadline - time.monotonic())))
+                if not self._wait_for_poll(cancel_event, deadline, interval) and not cancel_event.is_set():
+                    if throttled:
+                        raise throttled
+                    if wait_seconds:
+                        return tool_ok("(wait ended without claiming a message)")
+                    return tool_ok("(inbox empty)")
                 interval = min(interval * 2, 1.0)
             else:
                 return tool_err("[E_CANCELLED] Request cancelled by caller")
@@ -1303,10 +1358,8 @@ class IntercomMCPServer:
             return handlers[name](args, evt)
         except ToolValidationError as exc:
             return tool_err(str(exc))
-        except iclient.IntercomClientError as exc:
+        except (iclient.IntercomClientError, iclient.BrokerUnavailableError) as exc:
             return tool_err(_format_client_error(exc))
-        except iclient.BrokerUnavailableError as exc:
-            return tool_err(f"[E_BROKER_UNAVAILABLE] {exc}")
 
     def run_stdio(
         self,

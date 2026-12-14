@@ -66,6 +66,7 @@ class StubBroker:
         self.claim_release = threading.Event()
         self.claim_release.set()
         self.limit_next_claim = False
+        self.drop_response_for: Optional[str] = None
         self.integrity = "ok"
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -115,7 +116,7 @@ class StubBroker:
             req = proto.decode_ndjson(line)
             self.recorded_requests.append(dict(req))
             resp = self._dispatch(req, peer_uid, peer_pid, conn=conn)
-            if resp is not None:
+            if resp is not None and req.get("op") != self.drop_response_for:
                 conn.sendall(proto.encode_ndjson(resp))
         except Exception as exc:
             try:
@@ -1960,6 +1961,45 @@ class IntercomMCPServerTest(unittest.TestCase):
         finally:
             mcp.close()
 
+    def test_ephemeral_sender_survives_lost_send_and_ask_responses(self) -> None:
+        self.client.register(session_id="recipient", harness="claude", cwd=self.dir_other)
+        mcp = self._start_mcp(extra_env={"LLM_INTERCOM_HARNESS": "codex"})
+        try:
+            args = {"cwd": self.dir_empty, "to": "recipient", "message": "hello", "message_id": "lost-send"}
+            self.broker.drop_response_for = "send"
+            failure = mcp.call_tool("intercom_send_message", args)
+            self.assertTrue(failure.get("isError"))
+            self.assertIn("E_BROKER_UNAVAILABLE", _text_of(failure))
+            self.assertIn("message_id", _text_of(failure))
+            sends = [r for r in self.broker.recorded_requests if r["op"] == "send"]
+            self.assertEqual(len(sends), 1)
+            sender = sends[0]["from_session"]
+            self.assertIn(f"from_session={sender}", _text_of(failure))
+            self.broker.drop_response_for = None
+            retry = mcp.call_tool("intercom_send_message", dict(args, from_session=sender))
+            self.assertIn("idempotent replay", _text_of(retry))
+            messages = self.client.claim_inbox("recipient")["messages"]
+            self.assertEqual([m["message_id"] for m in messages], ["lost-send"])
+
+            self.broker.drop_response_for = "ask"
+            _, pending = mcp.send_request_async("tools/call", {
+                "name": "intercom_ask", "arguments": dict(args, message="ready?", message_id="lost-ask"),
+            })
+            question = mcp.call_tool("intercom_check_inbox", {"from_session": "recipient", "wait_seconds": 3})
+            self.assertIn("lost-ask", _text_of(question))
+            asks = [r for r in self.broker.recorded_requests if r["op"] == "ask"]
+            self.assertEqual(len(asks), 1)
+            asker = asks[0]["from_session"]
+            self.assertNotEqual(asker, sender)
+            self.client.send("recipient", asker, "ready", reply_to="lost-ask")
+            failure = pending.get(timeout=3)["result"]
+            self.assertTrue(failure.get("isError"))
+            self.assertIn("E_BROKER_UNAVAILABLE", _text_of(failure))
+            self.assertIn(f"from_session={asker}", _text_of(failure))
+            self.assertIn("message_id", _text_of(failure))
+        finally:
+            mcp.close()
+
     def test_duplicate_active_id_cannot_take_another_calls_response(self) -> None:
         self.client.register(session_id="recipient", harness="codex", cwd=self.dir_shared)
         mcp = self._start_mcp()
@@ -2149,6 +2189,29 @@ class IntercomMCPServerTest(unittest.TestCase):
                 claims = [r for r in self.broker.recorded_requests if r["op"] == "rollback_claim"]
                 self.assertEqual(claims[-1]["message_ids"] if claims else [], [sent["message_id"]])
                 self.assertEqual(self.client.claim_inbox("recipient")["messages"][0]["message_id"], sent["message_id"])
+
+    def test_repeated_inbox_claims_share_a_budget_without_delaying_initial_claims(self) -> None:
+        self.client.register(session_id="recipient", harness="codex", cwd=self.dir_other)
+        mcp = self._start_mcp(extra_env={"CODEX_THREAD_ID": "recipient"})
+        try:
+            start = time.monotonic()
+            waits = [
+                mcp.send_request_async("tools/call", {
+                    "name": "intercom_check_inbox", "arguments": {"wait_seconds": 0.8},
+                })[1]
+                for _ in range(12)
+            ]
+            for result in waits:
+                self.assertEqual(_text_of(result.get(timeout=3)["result"]), "(wait ended without claiming a message)")
+            elapsed = time.monotonic() - start
+            claims = [r for r in self.broker.recorded_requests if r["op"] == "claim_inbox"]
+            self.assertEqual(len({r["claimer"] for r in claims}), len(waits))
+            repeats = len(claims) - len(waits)
+            self.assertGreater(repeats, 0)
+            self.assertLessEqual(repeats, 1 + elapsed * proto.RATE_LIMIT_PER_SEC / 2)
+            self.assertLess(elapsed, 3)
+        finally:
+            mcp.close()
 
     def test_inbox_poll_retries_throttle_and_stops_on_signal(self) -> None:
         self.client.register(session_id="sender", harness="agy", cwd=self.dir_shared)
