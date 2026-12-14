@@ -101,6 +101,20 @@ class ClaudeBridgeTests(unittest.TestCase):
         self.assertNotIn("inbound_policy", sent)
         self.assertNotIn("owner_origin", sent)
 
+    def test_reset_retries_only_known_pre_dispatch_refusal(self) -> None:
+        from client import BrokerUnavailableError, IntercomClientError
+
+        for failure, attempts in ((IntercomClientError("E_RATE_LIMITED", "busy"), 2),
+                                  (BrokerUnavailableError("connection closed"), 1)):
+            bridge = ClaudeIntercomBridge("receiver", "/", socket_path="/unused")
+            bridge._subscribed.set()
+            bridge._ctrl_queue.put({"cmd": "human_turn"})
+            bridge._ctrl_queue.put(None)
+            with mock.patch("client.IntercomClient.call", side_effect=[failure, {}]) as call, \
+                    mock.patch("sys.stderr", io.StringIO()):
+                bridge._control_worker_loop()
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["human_turn"] * attempts)
+
     def test_badge_reads_only_the_count(self) -> None:
         bridge = ClaudeIntercomBridge("receiver", "/", socket_path="/unused")
         bridge._subscribed.set()

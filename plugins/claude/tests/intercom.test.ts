@@ -83,6 +83,7 @@ type World = {
   rpcHandler?: (op: string, payload: Record<string, unknown>, reqId: string) => Record<string, unknown> | undefined
   onPromptSubmit?: (text: string) => Promise<{ text: string } | { drop: string }> | { text: string } | { drop: string }
   onProcessOpen?: (argv: string[], tok: string) => Promise<void> | void
+  onProcessSend?: (cmd: Record<string, unknown>) => void
   onTurnAbort?: () => Promise<void>
   closeAutoExitsBridge?: boolean
 }
@@ -162,6 +163,7 @@ function wireStubs(on: On, w: World, env: Record<string, string> = {}): MockCloc
       const trimmed = line.trim()
       if (!trimmed) continue
       const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      w.onProcessSend?.(parsed)
       w.sentCmds.push(parsed)
       if (parsed.cmd === 'rpc' && typeof parsed.req_id === 'string' && typeof parsed.op === 'string') {
         const resp = w.rpcHandler?.(parsed.op, (parsed.payload as Record<string, unknown>) ?? {}, parsed.req_id)
@@ -245,6 +247,15 @@ describe('pure intercom helpers', () => {
     expect(parseBridgeFrame('{"event":"rpc_result","ok":true}')).toBeUndefined()
 
     expect(encodeBridgeCmd({ cmd: 'human_turn' })).toBe('{"cmd":"human_turn"}\n')
+  })
+
+  test('a full broker frame fits inside the bridge envelope while oversized lines are discarded', () => {
+    const result = { id: 'r', ok: true, formatted_block: '' }
+    result.formatted_block = 'x'.repeat(1024 * 1024 - JSON.stringify(result).length - 1)
+    const line = JSON.stringify({ event: 'rpc_result', req_id: 'r_123', ok: true, result })
+    const chunk = splitNdjsonChunk('', line)
+    expect(splitNdjsonChunk(chunk.rest, '\n').lines[0]?.length).toBe(line.length)
+    expect(splitNdjsonChunk('', line + 'x'.repeat(2048)).rest).toBe('')
   })
 
   test('decideDeliveryAction routes all (isBusy, priority) combinations', () => {
@@ -555,6 +566,29 @@ describe('bridge lifecycle and delivery routing', () => {
     release?.()
     w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
     await drain(clock, () => w.sentCmds.some((c) => c.cmd === 'human_turn'))
+    expect(w.sentCmds.filter((c) => c.cmd === 'human_turn').length).toBe(1)
+    await endSession($)
+  })
+
+  test('a failed human_turn write is retried on the next bridge for this session', async ($, on) => {
+    let attempts = 0
+    const w = createWorld({
+      onProcessSend: (cmd) => {
+        if (cmd.cmd === 'human_turn' && ++attempts === 1) throw new Error('closed pipe')
+      },
+    })
+    const clock = wireStubs(on, w)
+    await startSession($, false)
+    await drain(clock, () => w.openedArgvs.length === 1)
+    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await drain(clock)
+    await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } } as never)
+    await drain(clock, () => attempts === 1)
+    w.bridge.close()
+    await drain(clock)
+    await clock.advance(1_000)
+    await drain(clock, () => attempts === 2)
+    expect(attempts).toBe(2)
     expect(w.sentCmds.filter((c) => c.cmd === 'human_turn').length).toBe(1)
     await endSession($)
   })
@@ -910,6 +944,119 @@ describe('bridge lifecycle and delivery routing', () => {
       '<cross-session-message message-id="m_urgent" priority="now">STOP</cross-session-message>',
     ])
 
+    await endSession($)
+  })
+
+  test('a dropped replacement restores idle even if the aborted turn already completed', async ($, on) => {
+    let drop: ((result: { drop: string }) => void) | undefined
+    const w = createWorld({
+      onPromptSubmit: () => new Promise<{ drop: string }>((resolve) => { drop = resolve }),
+      rpcHandler: (op, _payload, id) => ({
+        event: 'rpc_result', req_id: id, ok: true,
+        result: op === 'claim_inbox'
+          ? { count: 1, messages: [{ message_id: 'urgent' }], formatted_block: 'urgent' }
+          : { rolled_back: 1 },
+      }),
+    })
+    const clock = wireStubs(on, w)
+    await startSession($, false)
+    await drain(clock, () => w.openedArgvs.length === 1)
+    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await $.turn.start({ text: 'work', turnId: 'original' })
+    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'urgent', priority: 'now' } })
+    await drain(clock, () => drop !== undefined)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 'original', reason: 'aborted' })
+    await drain(clock)
+    expect(w.sentCmds.some((c) => c.status === 'idle')).toBe(false)
+    drop?.({ drop: 'cancelled' })
+    await drain(clock, () => w.sentCmds.some((c) => c.status === 'idle'))
+    expect(w.sentCmds.filter((c) => c.status === 'idle').length).toBe(1)
+    expect(w.sentCmds.find((c) => c.op === 'rollback_claim')?.payload).toMatchObject({ message_ids: ['urgent'] })
+    await endSession($)
+  })
+
+  test('a quiet message and its unread badge cannot start a turn on completion', async ($, on) => {
+    const w = createWorld({
+      rpcHandler: (_op, payload, id) => ({
+        event: 'rpc_result', req_id: id, ok: true,
+        result: payload.wake_only
+          ? { count: 0, messages: [] }
+          : { count: 1, messages: [{ message_id: 'quiet' }], formatted_block: 'quiet' },
+      }),
+    })
+    const clock = wireStubs(on, w)
+    await startSession($, false)
+    await drain(clock, () => w.openedArgvs.length === 1)
+    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await $.turn.start({ text: 'work', turnId: 'current' })
+    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'quiet', priority: 'now', no_wake: true } })
+    w.bridge.pushStdout({ event: 'badge', peers: 1, unread: 1 })
+    await drain(clock)
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'current', reason: 'answer' })
+    await drain(clock, () => w.sentCmds.some((c) => c.op === 'claim_inbox'))
+    expect(w.sentCmds.find((c) => c.op === 'claim_inbox')?.payload).toMatchObject({ wake_only: true })
+    expect(w.abortedTurns).toEqual([])
+    expect(w.submittedPrompts).toEqual([])
+    await endSession($)
+  })
+
+  test('a deferred claim continues across partial pages without another badge', async ($, on) => {
+    let pages = 0
+    const w = createWorld({
+      rpcHandler: (_op, _payload, id) => {
+        const messageId = 'p' + String(++pages)
+        return {
+          event: 'rpc_result', req_id: id, ok: true,
+          result: pages <= 2
+            ? { count: 1, messages: [{ message_id: messageId }], formatted_block: messageId }
+            : { count: 0, messages: [] },
+        }
+      },
+    })
+    const clock = wireStubs(on, w)
+    await startSession($, false)
+    await drain(clock, () => w.openedArgvs.length === 1)
+    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    for (const turnId of ['first', 'second', 'third']) {
+      await $.turn.start({ text: 'work', turnId })
+      if (turnId === 'first') {
+        w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'p1', priority: 'later' } })
+        await drain(clock)
+      }
+      await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+      await drain(clock)
+    }
+    expect(w.submittedPrompts).toEqual(['p1', 'p2'])
+    expect(pages).toBe(3)
+    await endSession($)
+  })
+
+  test('deferred updates from many peers continue beyond twelve consecutive turns', async ($, on) => {
+    let claims = 0
+    const w = createWorld({
+      rpcHandler: (_op, _payload, id) => {
+        const messageId = `message-${++claims}`
+        return {
+          event: 'rpc_result', req_id: id, ok: true,
+          result: { count: 1, messages: [{ message_id: messageId }], formatted_block: messageId },
+        }
+      },
+    })
+    const clock = wireStubs(on, w)
+    await startSession($, false)
+    await drain(clock, () => w.openedArgvs.length === 1)
+    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    for (let i = 1; i <= 17; i++) {
+      const turnId = `turn-${i}`
+      await $.turn.start({ text: 'work', turnId })
+      w.bridge.pushStdout({
+        event: 'deliver', message: { from_session: `peer-${i}`, message_id: `message-${i}`, priority: 'later' },
+      })
+      await drain(clock)
+      await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+      await drain(clock, () => w.submittedPrompts.length === i)
+      expect(w.submittedPrompts[i - 1]).toBe(`message-${i}`)
+    }
     await endSession($)
   })
 

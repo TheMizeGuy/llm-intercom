@@ -29,7 +29,7 @@ Use `/intercom inbox` to preview pending messages without consuming them. Type `
 
 ## Delivery timing
 
-When Claude is idle, an incoming message can start a turn unless the sender requested quiet delivery. During a turn, `now` can interrupt work, `next` arrives after the next tool call or when the turn ends, and `later` waits until the end of the turn. A quiet message never triggers an interruption.
+When Claude is idle, an incoming message can start a turn unless the sender requested quiet delivery. During a turn, `now` can interrupt work, `next` arrives after the next tool call or when the turn ends, and `later` waits until the end of the turn. Quiet mail never starts another turn. Claude can collect quiet `now` and `next` mail after a tool call. Use `intercom inbox --claim` inside the receiving session to collect quiet `later` mail explicitly.
 
 ## Runtime paths
 

@@ -48,6 +48,7 @@ import {
   type BridgeCmd,
   type BridgeDeliverFrame,
   type BridgeFrame,
+  type BridgeHumanTurnCmd,
   type BridgePeerIdleNoticeFrame,
   type BridgeRpcResultFrame,
   type InboundPolicy,
@@ -62,7 +63,6 @@ const COMMAND_RPC_TIMEOUT_MS = 1_500
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const
 const MAX_RECONNECTS = RECONNECT_DELAYS_MS.length
 const MAX_PENDING_IDLE_NOTICES = 8
-const MAX_CONSECUTIVE_DRAINS = 12
 
 type BridgeHandle = {
   id: number
@@ -112,8 +112,7 @@ type State = {
   isBusy: boolean
   abortedTurnIds: Set<string>
   hasPendingDeferred: boolean
-  consecutiveDrains: number
-  pendingHumanTurn: boolean
+  pendingHumanTurn: BridgeHumanTurnCmd | null
   pendingIdleNotices: string[]
   deliveryChain: Promise<void>
   inboundPolicy: InboundPolicy
@@ -145,8 +144,7 @@ function initialState(): State {
     isBusy: false,
     abortedTurnIds: new Set(),
     hasPendingDeferred: false,
-    consecutiveDrains: 0,
-    pendingHumanTurn: false,
+    pendingHumanTurn: null,
     pendingIdleNotices: [],
     deliveryChain: Promise.resolve(),
     inboundPolicy: 'allow',
@@ -184,6 +182,14 @@ async function sendBridgeCmd($: EngineInterface, cmd: BridgeCmd): Promise<boolea
   } catch (error) {
     debug($, `bridge send (${cmd.cmd}) failed`, error)
     return false
+  }
+}
+
+async function sendHumanTurn($: EngineInterface): Promise<void> {
+  const cmd: BridgeHumanTurnCmd = { cmd: 'human_turn' }
+  S.pendingHumanTurn = cmd
+  if (S.bridge && await sendBridgeCmd($, cmd) && S.pendingHumanTurn === cmd) {
+    S.pendingHumanTurn = null
   }
 }
 
@@ -288,29 +294,30 @@ async function rollbackClaim(
   }
 }
 
-function submitPromptDetached(
+async function submitPromptDetached(
   $: EngineInterface,
   text: string,
   label: string,
   rollback?: RollbackInfo,
-): void {
+  abortedTurnId?: string,
+): Promise<void> {
   const owner = S.bridge
-  void $.prompt.submit({ text }).then(
-    (res) => {
-      if (res.drop !== undefined) {
-        debug($, `${label} prompt.submit dropped: ${res.drop}`)
-        if (rollback && rollback.claimedIds.length > 0) {
-          void rollbackClaim($, rollback.sessionId, rollback.claimedIds, rollback.claimer, 'prompt.submit failed', owner)
-        }
-      }
-    },
-    (error: unknown) => {
-      debug($, `${label} prompt.submit failed`, error)
-      if (rollback && rollback.claimedIds.length > 0) {
-        void rollbackClaim($, rollback.sessionId, rollback.claimedIds, rollback.claimer, 'prompt.submit failed', owner)
-      }
-    },
-  )
+  try {
+    const res = await $.prompt.submit({ text })
+    if (res.drop === undefined) return
+    debug($, `${label} prompt.submit dropped: ${res.drop}`)
+  } catch (error) {
+    debug($, `${label} prompt.submit failed`, error)
+  }
+  if (rollback && rollback.claimedIds.length > 0) {
+    void rollbackClaim($, rollback.sessionId, rollback.claimedIds, rollback.claimer, 'prompt.submit failed', owner)
+  }
+  if (!abortedTurnId || !owner || owner !== S.bridge || !isCurrentGen(owner.gen)) return
+  if (S.activeTurnId !== null && S.activeTurnId !== abortedTurnId) return
+  // A completed abort may already have suppressed its idle update.
+  if (!S.abortedTurnIds.delete(abortedTurnId) && !S.isBusy) {
+    void sendBridgeCmd($, { cmd: 'presence', status: 'idle' })
+  }
 }
 
 function enqueueDelivery($: EngineInterface, work: () => Promise<void>): void {
@@ -335,21 +342,11 @@ async function handleDeliver($: EngineInterface, frame: BridgeDeliverFrame): Pro
   const msg = frame.message
   const msgId = typeof msg.message_id === 'string' && msg.message_id !== '' ? msg.message_id : undefined
   const priority = normalizePriority(msg.priority)
-  const noWake = msg.no_wake === true
-
-  if (noWake && !S.isBusy) {
-    // Leave quiet messages queued for the inbox.
-    return
-  }
+  if (msg.no_wake) return
 
   const action = decideDeliveryAction(S.isBusy, priority)
 
   if (action === 'defer_to_post_tool' || action === 'defer_to_turn_end') {
-    S.hasPendingDeferred = true
-    return
-  }
-
-  if (action === 'abort_and_submit' && noWake) {
     S.hasPendingDeferred = true
     return
   }
@@ -393,7 +390,7 @@ async function handleDeliver($: EngineInterface, frame: BridgeDeliverFrame): Pro
     return
   }
 
-  const shouldPreempt = isPreempt || (S.isBusy && priority === 'now' && !noWake)
+  const shouldPreempt = isPreempt || (S.isBusy && priority === 'now')
   if (!shouldPreempt && S.isBusy) {
     await rollbackClaim($, sessionId, claimedIds, claimer, 'session became busy before submit')
     if (isCurrentGen(handle.gen)) S.hasPendingDeferred = true
@@ -420,11 +417,12 @@ async function handleDeliver($: EngineInterface, frame: BridgeDeliverFrame): Pro
         return
       }
     }
-    submitPromptDetached($, block, 'preempt', { sessionId, claimedIds, claimer })
+    const abortedTurnId = turnId && S.abortedTurnIds.has(turnId) ? turnId : undefined
+    void submitPromptDetached($, block, 'preempt', { sessionId, claimedIds, claimer }, abortedTurnId)
     return
   }
 
-  submitPromptDetached($, block, 'idle', { sessionId, claimedIds, claimer })
+  void submitPromptDetached($, block, 'idle', { sessionId, claimedIds, claimer })
 }
 
 async function handlePeerIdleNotice($: EngineInterface, frame: BridgePeerIdleNoticeFrame): Promise<void> {
@@ -469,7 +467,7 @@ async function handlePeerIdleNotice($: EngineInterface, frame: BridgePeerIdleNot
       return
     }
     const block = typeof claimed.result.formatted_block === 'string' ? claimed.result.formatted_block.trim() : ''
-    submitPromptDetached($, block || notice, 'peer_idle_notice', { sessionId, claimedIds, claimer })
+    void submitPromptDetached($, block || notice, 'peer_idle_notice', { sessionId, claimedIds, claimer })
     return
   }
   if (S.isBusy) {
@@ -478,7 +476,7 @@ async function handlePeerIdleNotice($: EngineInterface, frame: BridgePeerIdleNot
     }
     return
   }
-  submitPromptDetached($, notice, 'peer_idle_notice')
+  void submitPromptDetached($, notice, 'peer_idle_notice')
 }
 
 async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<void> {
@@ -507,7 +505,7 @@ async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<
   const handle = S.bridge
   const claimer = 'claude-mod-turn-end'
 
-  if (shouldClaim && sessionId !== '' && S.bridge !== null && S.bridgeState === 'connected' && S.consecutiveDrains < MAX_CONSECUTIVE_DRAINS) {
+  if (shouldClaim && sessionId !== '' && S.bridge !== null && S.bridgeState === 'connected') {
     const claimed = await bridgeRpc(
       $,
       'claim_inbox',
@@ -517,11 +515,14 @@ async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<
         claimer,
         max_count: 10,
         format_mode: 'idle',
+        wake_only: true,
       },
       RPC_TIMEOUT_MS,
     )
     if (claimed.ok && claimed.result) {
       const count = typeof claimed.result.count === 'number' ? claimed.result.count : 0
+      // A full byte budget can leave another page even when the item count is small.
+      if (count > 0 && isCurrentGen(gen)) S.hasPendingDeferred = true
       const block = typeof claimed.result.formatted_block === 'string' ? claimed.result.formatted_block.trim() : ''
       if (count > 0 && block !== '') {
         claimedIds = extractClaimedIds(claimed.result)
@@ -529,6 +530,8 @@ async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<
       } else if (count > 0) {
         await rollbackClaim($, sessionId, extractClaimedIds(claimed.result), claimer, 'empty claim response', handle)
       }
+    } else if (isCurrentGen(gen)) {
+      S.hasPendingDeferred = true
     }
   }
 
@@ -556,15 +559,7 @@ async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<
   if (parts.length === 0) {
     return
   }
-  if (S.consecutiveDrains >= MAX_CONSECUTIVE_DRAINS) {
-    if (claimedIds.length > 0) {
-      await rollbackClaim($, sessionId, claimedIds, claimer, 'drain cap reached')
-    }
-    debug($, `drain cap (${MAX_CONSECUTIVE_DRAINS}) reached; waiting for human turn`)
-    return
-  }
-  S.consecutiveDrains += 1
-  submitPromptDetached(
+  void submitPromptDetached(
     $,
     parts.join('\n\n'),
     'turn-end',
@@ -871,10 +866,7 @@ async function startBridge($: EngineInterface): Promise<void> {
     const handle: BridgeHandle = { id: ++S.bridgeSeq, gen, argv, token: opened.token, closed: false, replaced: false, lateClaims: new Map() }
     S.bridge = handle
 
-    if (S.pendingHumanTurn) {
-      S.pendingHumanTurn = false
-      void sendBridgeCmd($, { cmd: 'human_turn' })
-    }
+    if (S.pendingHumanTurn) void sendHumanTurn($)
     if (S.isBusy) void sendBridgeCmd($, { cmd: 'presence', status: 'busy' })
 
     void readBridgeLoop($, handle)
@@ -1143,8 +1135,7 @@ export const register: Register = (on) => {
       S.isBusy = false
       S.abortedTurnIds.clear()
       S.hasPendingDeferred = false
-      S.consecutiveDrains = 0
-      S.pendingHumanTurn = false
+      S.pendingHumanTurn = null
       S.pendingIdleNotices = []
       const rotGen = S.bridgeGen
       try {
@@ -1163,9 +1154,7 @@ export const register: Register = (on) => {
 
   on('prompt.submit', ($, e, next) => {
     if (e.origin.kind === 'composer') {
-      S.consecutiveDrains = 0
-      if (!S.bridge) S.pendingHumanTurn = true
-      else void sendBridgeCmd($, { cmd: 'human_turn' })
+      void sendHumanTurn($)
     }
     if (
       S.sessionId !== '' &&

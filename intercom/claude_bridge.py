@@ -606,7 +606,13 @@ class ClaudeIntercomBridge:
                     tok = item.get("session_token") or self.session_token
                     if tok:
                         ht_payload["session_token"] = tok
-                    cli.call("human_turn", ht_payload, cancel_event=self._stop_event)
+                    try:
+                        cli.call("human_turn", ht_payload, cancel_event=self._stop_event)
+                    except intercom_client.IntercomClientError as exc:
+                        # This refusal precedes dispatch. A transport timeout could have applied the reset.
+                        if exc.code != "E_RATE_LIMITED" or self._stop_event.wait(0.12):
+                            raise
+                        cli.call("human_turn", ht_payload, cancel_event=self._stop_event)
             except Exception as exc:
                 if not self._stop_event.is_set():
                     self._log(f"{kind} RPC failed: {exc}")

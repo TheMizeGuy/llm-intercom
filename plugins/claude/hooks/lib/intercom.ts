@@ -3,7 +3,8 @@
 export const PLUGIN = 'llm-intercom'
 export const COMMAND_STATUS = 'intercom'
 export const COMMAND_POLICY = 'intercom-policy'
-export const MAX_LINE_BYTES = 1024 * 1024
+// The bridge wraps a broker frame (up to 1 MiB) in an rpc_result envelope.
+export const MAX_LINE_BYTES = 1024 * 1024 + 1024
 
 export type MessagePriority = 'now' | 'next' | 'later'
 export type InboundPolicy = 'allow' | 'hold' | 'refuse'
