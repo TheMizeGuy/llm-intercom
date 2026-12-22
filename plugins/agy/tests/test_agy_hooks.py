@@ -205,7 +205,7 @@ class StaticPluginTests(unittest.TestCase):
             manifest = json.load(fh)
         self.assertEqual(manifest.get("name"), "llm-intercom")
         self.assertEqual(manifest.get("displayName"), "LLM Intercom")
-        self.assertEqual(manifest.get("version"), "0.1.1")
+        self.assertEqual(manifest.get("version"), "0.2.0")
         self.assertEqual(manifest.get("skills"), "./skills")
         self.assertTrue(isinstance(manifest.get("description"), str) and manifest["description"])
         self.assertTrue(isinstance(manifest.get("author"), str) and manifest["author"])

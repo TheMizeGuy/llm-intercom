@@ -710,7 +710,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             res = init_2024["result"]
             self.assertEqual(res["protocolVersion"], "2024-11-05")
             self.assertEqual(res["capabilities"], {"tools": {}})
-            self.assertEqual(res["serverInfo"], {"name": "llm-intercom", "version": "0.1.1"})
+            self.assertEqual(res["serverInfo"], {"name": "llm-intercom", "version": "0.2.0"})
             self.assertIn("from_session", res["instructions"])
 
             init_fallback = mcp.request(

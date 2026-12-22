@@ -42,7 +42,7 @@ import client as iclient  # noqa: E402
 import protocol as proto  # noqa: E402
 
 SERVER_NAME = "llm-intercom"
-SERVER_VERSION = "0.1.1"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",

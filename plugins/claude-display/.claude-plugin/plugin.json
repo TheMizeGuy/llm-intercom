@@ -1,6 +1,6 @@
 {
   "name": "llm-intercom-display",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Show LLM Intercom messages as compact sender rows in the Claude Code terminal.",
   "author": {
     "name": "LLM Intercom contributors"
