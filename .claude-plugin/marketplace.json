@@ -12,7 +12,7 @@
     {
       "name": "llm-intercom-display",
       "source": "./plugins/claude-display",
-      "description": "Show Intercom senders in the terminal and full messages in the expanded transcript.",
+      "description": "Show Intercom senders as compact rows in the terminal.",
       "version": "0.1.1"
     }
   ]

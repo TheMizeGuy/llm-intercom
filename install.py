@@ -42,6 +42,8 @@ FILES = (
     "plugins/claude/hooks/register.ts",
     "plugins/claude/hooks/lib/intercom.ts",
     "plugins/claude/hooks/cli/drain_next.py",
+    "plugins/claude/hooks/cli/drain_next.sh",
+    "plugins/claude/hooks/cli/guard_inbox.py",
     "plugins/claude-display/.claude-plugin/plugin.json",
     "plugins/claude-display/hooks/hooks.json",
     "plugins/claude-display/hooks/register.ts",

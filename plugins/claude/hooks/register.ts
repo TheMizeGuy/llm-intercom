@@ -4,15 +4,17 @@
  * - Opens `~/.local/share/llm-intercom/intercom/claude_bridge.py` via `$.process.open` on
  *   `session.start` for bidirectional NDJSON communication with the local
  *   LLM Intercom broker.
+ * - Never claims mail: `$.prompt.submit` only queues a prompt, so a claim here could
+ *   be recorded as read hours before the model sees it. It submits one wake line and the
+ *   `UserPromptSubmit` command hook (`hooks/cli/drain_next.py`) claims when the turn starts.
  * - Routes inbound `deliver` frames by priority:
- *     - idle -> atomic `claim_inbox` RPC + `$.prompt.submit`
- *     - busy + `now` -> atomic `claim_inbox` + `$.turn.abort` + `$.prompt.submit`
- *     - busy + `next` -> left for the Code-Mode-safe `PostToolUse` command hook
- *       (`hooks/cli/drain_next.py`), with `turn.complete` fallback
- *     - busy + `later` -> drained at `turn.complete`
+ *     - idle -> wake
+ *     - busy + `now` -> `$.turn.abort` + wake, if the message still waits
+ *     - busy + `next` -> left for the same command hook on `PostToolUse`
+ *     - busy + `later` -> left for the end of the turn, which wakes if mail still waits
  * - Tracks `prompt.submit` (composer -> `human_turn` loop-breaker reset + once-per-session
  *   `[intercom] session=<id> ref=<6hex>` banner), `turn.start` (`busy`), and
- *   `turn.complete` (`idle` + deferred inbox drain).
+ *   `turn.complete` (`idle` + a wake for mail that still waits).
  * - Registers `/intercom` (any origin, no model turn) and owner-only
  *   `/intercom-policy <allow|hold|refuse>` (`e.origin.kind === 'composer'` strictly).
  * - Registers zero Code-Mode-blocking events (`tool.call`, `tool.run`, `classic.*`, etc.);
@@ -27,24 +29,24 @@ import type { Child, CommandRunResult, EngineInterface, Register, Timer } from '
 import {
   COMMAND_POLICY,
   COMMAND_STATUS,
-  decideDeliveryAction,
   encodeBridgeCmd,
-  extractClaimedIds,
-  formatIdleNotice,
   formatInboxText,
   formatPeersText,
   formatSessionBanner,
   formatStatusText,
+  formatWake,
   INTERCOM_USAGE,
   normalizeInboundPolicy,
   normalizePriority,
   parseBridgeFrame,
   parseIntercomArgs,
   parsePolicyArgs,
+  parseWaitingMail,
   PLUGIN,
   POLICY_USAGE,
   sessionRef,
   splitNdjsonChunk,
+  STOPPED_TURN_NOTE,
   type BridgeCmd,
   type BridgeDeliverFrame,
   type BridgeFrame,
@@ -54,6 +56,8 @@ import {
   type InboundPolicy,
   type IntercomMessageSummary,
   type IntercomSessionSummary,
+  type MessagePriority,
+  type WaitingMail,
 } from './lib/intercom'
 
 const DEFAULT_BRIDGE_DIR = '.local/share/llm-intercom/intercom'
@@ -61,32 +65,21 @@ const RPC_TIMEOUT_MS = 5_000
 const POLICY_RPC_TIMEOUT_MS = 4_000
 const COMMAND_RPC_TIMEOUT_MS = 1_500
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const
+const RECHECK_MS = 60_000
 const MAX_RECONNECTS = RECONNECT_DELAYS_MS.length
-const MAX_PENDING_IDLE_NOTICES = 8
 
 type BridgeHandle = {
   id: number
   gen: number
   token: Child
-  argv: string[]
   closed: boolean
   replaced: boolean
-  lateClaims: Map<string, { sessionId: string; claimer: string }>
-  abortingClaim?: RollbackInfo
-  withdrawn?: Set<string>
-  sessionToken?: string
 }
 
 type PendingRpc = {
   resolve: (frame: BridgeRpcResultFrame) => void
   reject: (err: Error) => void
   timer: Timer | null
-}
-
-type RollbackInfo = {
-  sessionId: string
-  claimedIds: readonly string[]
-  claimer: string
 }
 
 type State = {
@@ -106,14 +99,15 @@ type State = {
   stopping: boolean
   reconnectAttempt: number
   reconnectTimer: Timer | null
+  recheckTimer: Timer | null
   rpcSeq: number
   pendingRpcs: Map<string, PendingRpc>
   activeTurnId: string | null
   isBusy: boolean
   abortedTurnIds: Set<string>
-  hasPendingDeferred: boolean
+  wakePending: boolean
+  turnEndWake: { id: string; tries: number }
   pendingHumanTurn: BridgeHumanTurnCmd | null
-  pendingIdleNotices: string[]
   deliveryChain: Promise<void>
   inboundPolicy: InboundPolicy
   peersCount: number
@@ -138,14 +132,15 @@ function initialState(): State {
     stopping: false,
     reconnectAttempt: 0,
     reconnectTimer: null,
+    recheckTimer: null,
     rpcSeq: 0,
     pendingRpcs: new Map(),
     activeTurnId: null,
     isBusy: false,
     abortedTurnIds: new Set(),
-    hasPendingDeferred: false,
+    wakePending: false,
+    turnEndWake: { id: '', tries: 0 },
     pendingHumanTurn: null,
-    pendingIdleNotices: [],
     deliveryChain: Promise.resolve(),
     inboundPolicy: 'allow',
     peersCount: 0,
@@ -218,10 +213,6 @@ async function bridgeRpc(
       timer = $.clock.after(timeoutMs, () => {
         if (S.pendingRpcs.delete(reqId)) {
           reject(new Error(`RPC ${op} timed out after ${timeoutMs}ms`))
-          if (op === 'claim_inbox' && typeof payload.session_id === 'string' && typeof payload.claimer === 'string') {
-            handle.lateClaims.set(reqId, { sessionId: payload.session_id, claimer: payload.claimer })
-            $.clock.after(30_000, () => { handle.lateClaims.delete(reqId) })
-          }
         }
       })
     } catch {
@@ -263,308 +254,102 @@ function isCurrentGen(gen: number): boolean {
   return gen === S.bridgeGen && !S.stopping
 }
 
-async function rollbackClaim(
-  $: EngineInterface,
-  sessionId: string,
-  claimedIds: readonly string[],
-  claimer: string,
-  detail: string,
-  owner = S.bridge,
-  timeoutMs = RPC_TIMEOUT_MS,
-): Promise<void> {
-  if (sessionId === '' || claimedIds.length === 0) {
-    return
-  }
-  if (owner && (owner.closed || S.bridge !== owner)) {
-    return recoverClaim($, owner, { sessionId, claimedIds, claimer }, detail)
-  }
-  const res = await bridgeRpc(
-    $,
-    'rollback_claim',
-    {
-      session_id: sessionId,
-      message_ids: [...claimedIds],
-      expected_claimer: claimer,
-      detail,
-    },
-    timeoutMs,
-  )
-  if (!res.ok) {
-    debug($, `rollback_claim failed (${claimer}): ${res.error ?? 'unknown'}`)
-  }
-}
-
-async function submitPromptDetached(
-  $: EngineInterface,
-  text: string,
-  label: string,
-  rollback?: RollbackInfo,
-  abortedTurnId?: string,
-): Promise<void> {
-  const owner = S.bridge
+/** Submits one wake prompt. Its turn may start much later, so nothing is claimed here. */
+async function wake($: EngineInterface, text: string, abortedTurnId?: string): Promise<void> {
+  if (S.stopping || (S.wakePending && abortedTurnId === undefined)) return
+  const sessionId = S.sessionId
+  S.wakePending = true
   try {
     const res = await $.prompt.submit({ text })
     if (res.drop === undefined) return
-    debug($, `${label} prompt.submit dropped: ${res.drop}`)
+    debug($, `wake did not start a turn: ${res.drop}`)
   } catch (error) {
-    debug($, `${label} prompt.submit failed`, error)
+    debug($, 'wake failed', error)
+  } finally {
+    S.wakePending = false
   }
-  if (rollback && rollback.claimedIds.length > 0) {
-    void rollbackClaim($, rollback.sessionId, rollback.claimedIds, rollback.claimer, 'prompt.submit failed', owner)
-  }
-  if (!abortedTurnId || !owner || owner !== S.bridge || !isCurrentGen(owner.gen)) return
-  if (S.activeTurnId !== null && S.activeTurnId !== abortedTurnId) return
-  // A completed abort may already have suppressed its idle update.
-  if (!S.abortedTurnIds.delete(abortedTurnId) && !S.isBusy) {
-    void sendBridgeCmd($, { cmd: 'presence', status: 'idle' })
-  }
+  if (S.sessionId !== sessionId) return
+  // If the stopped turn has not reported its end yet, that end does this check.
+  if (abortedTurnId !== undefined && S.abortedTurnIds.delete(abortedTurnId)) return
+  enqueueDelivery($, () => handleTurnComplete($))
+}
+
+/** Mail that may start a turn and still waits: ids without bodies, and nothing is claimed. Null when the look failed. */
+async function waitingMail($: EngineInterface, priorities?: MessagePriority[]): Promise<WaitingMail | undefined | null> {
+  const resp = await bridgeRpc($, 'peek_inbox', {
+    session_id: S.sessionId, wake_only: true, wake_source: true, max_count: 100, ...(priorities ? { priorities } : {}),
+  })
+  if (resp.ok) return parseWaitingMail(resp.result)
+  debug($, `peek_inbox failed: ${resp.error ?? 'unknown'}`)
+  return null
 }
 
 function enqueueDelivery($: EngineInterface, work: () => Promise<void>): void {
   const gen = S.bridgeGen
   S.deliveryChain = S.deliveryChain
     .then(async () => {
-      if (!isCurrentGen(gen)) return
-      const handle = S.bridge
-      if (handle) handle.withdrawn = new Set()
-      try {
-        await work()
-      } finally {
-        if (handle) handle.withdrawn = undefined
-      }
+      if (isCurrentGen(gen)) await work()
     })
     .catch((error: unknown) => debug($, 'delivery task failed', error))
 }
 
 async function handleDeliver($: EngineInterface, frame: BridgeDeliverFrame): Promise<void> {
-  const handle = S.bridge
-  if (!handle || handle.closed) return
   const msg = frame.message
-  const msgId = typeof msg.message_id === 'string' && msg.message_id !== '' ? msg.message_id : undefined
-  const priority = normalizePriority(msg.priority)
   if (msg.no_wake) return
-
-  const action = decideDeliveryAction(S.isBusy, priority)
-
-  if (action === 'defer_to_post_tool' || action === 'defer_to_turn_end') {
-    S.hasPendingDeferred = true
+  S.turnEndWake = { id: '', tries: 0 }
+  if (!S.isBusy) {
+    void wake($, formatWake(1, frame.sender?.harness, frame.sender?.ref, msg.expects_reply))
     return
   }
-
+  // `next` waits for the PostToolUse hook and `later` for the end of the turn.
+  if (normalizePriority(msg.priority) !== 'now') return
+  const turnId = S.activeTurnId
   const sessionId = S.sessionId
-  if (sessionId === '' || S.stopping) {
+  const waiting = await waitingMail($, ['now'])
+  if (!waiting || turnId === null || S.activeTurnId !== turnId || S.stopping) return
+  if (S.abortedTurnIds.has(turnId)) return
+  if (S.abortedTurnIds.size >= 32) S.abortedTurnIds.clear()
+  S.abortedTurnIds.add(turnId)
+  try {
+    await $.turn.abort({ turnId })
+  } catch (error) {
+    S.abortedTurnIds.delete(turnId)
+    debug($, `turn.abort(${turnId}) failed`, error)
     return
   }
-
-  const isPreempt = action === 'abort_and_submit'
-  const claimer = isPreempt ? 'claude-mod-now' : 'claude-mod-idle'
-  const claimPayload: Record<string, unknown> = {
-    session_id: sessionId,
-    priorities: isPreempt ? ['now'] : ['now', 'next', 'later'],
-    claimer,
-    max_count: 1,
-    format_mode: isPreempt ? 'busy' : 'idle',
-  }
-  if (msgId !== undefined) {
-    claimPayload.message_ids = [msgId]
-  }
-
-  const claimed = await bridgeRpc($, 'claim_inbox', claimPayload, RPC_TIMEOUT_MS)
-  if (!claimed.ok || !claimed.result) {
-    debug($, `claim_inbox failed for ${msgId ?? 'inbox'}: ${claimed.error ?? 'unknown'}`)
-    return
-  }
-  const block = typeof claimed.result.formatted_block === 'string' ? claimed.result.formatted_block.trim() : ''
-  const count = typeof claimed.result.count === 'number' ? claimed.result.count : 0
-  if (count === 0) {
-    return
-  }
-  const claimedIds = extractClaimedIds(claimed.result, msgId)
-  if (block === '' || claimedIds.some((id) => handle.withdrawn?.has(id))) {
-    await rollbackClaim($, sessionId, claimedIds, claimer, 'empty or withdrawn claim', handle)
-    return
-  }
-
-  if (!isCurrentGen(handle.gen) || S.bridge !== handle || S.sessionId !== sessionId) {
-    await rollbackClaim($, sessionId, claimedIds, claimer, 'session ended before submit', handle)
-    return
-  }
-
-  const shouldPreempt = isPreempt || (S.isBusy && priority === 'now')
-  if (!shouldPreempt && S.isBusy) {
-    await rollbackClaim($, sessionId, claimedIds, claimer, 'session became busy before submit')
-    if (isCurrentGen(handle.gen)) S.hasPendingDeferred = true
-    return
-  }
-
-  if (shouldPreempt) {
-    const turnId = S.activeTurnId
-    if (turnId !== null) {
-      if (S.abortedTurnIds.size >= 32) {
-        S.abortedTurnIds.clear()
-      }
-      S.abortedTurnIds.add(turnId)
-      handle.abortingClaim = { sessionId, claimedIds, claimer }
-      await $.turn.abort({ turnId }).catch((error: unknown) => {
-        if (isCurrentGen(handle.gen)) S.abortedTurnIds.delete(turnId)
-        debug($, `turn.abort(${turnId}) failed`, error)
-      })
-      if (!isCurrentGen(handle.gen) || S.bridge !== handle || S.sessionId !== sessionId) return
-      handle.abortingClaim = undefined
-      if (claimedIds.some((id) => handle.withdrawn?.has(id))) {
-        S.abortedTurnIds.delete(turnId)
-        await rollbackClaim($, sessionId, claimedIds, claimer, 'withdrawn during abort', handle)
-        return
-      }
-    }
-    const abortedTurnId = turnId && S.abortedTurnIds.has(turnId) ? turnId : undefined
-    void submitPromptDetached($, block, 'preempt', { sessionId, claimedIds, claimer }, abortedTurnId)
-    return
-  }
-
-  void submitPromptDetached($, block, 'idle', { sessionId, claimedIds, claimer })
+  if (S.sessionId === sessionId) void wake($, `${waiting.wake}\n${STOPPED_TURN_NOTE}`, turnId)
 }
 
-async function handlePeerIdleNotice($: EngineInterface, frame: BridgePeerIdleNoticeFrame): Promise<void> {
-  const gen = S.bridgeGen
-  const handle = S.bridge
-  const notice = formatIdleNotice(frame)
-  if (frame.message_id && S.sessionId !== '' && !S.stopping) {
-    if (S.isBusy) {
-      S.hasPendingDeferred = true
-      return
-    }
-    const sessionId = S.sessionId
-    const claimer = 'claude-mod-idle-notice'
-    const claimed = await bridgeRpc(
-      $,
-      'claim_inbox',
-      {
-        session_id: sessionId,
-        priorities: ['now', 'next', 'later'],
-        claimer,
-        max_count: 1,
-        format_mode: 'idle',
-        message_ids: [frame.message_id],
-      },
-      RPC_TIMEOUT_MS,
-    )
-    if (!claimed.ok || !claimed.result) {
-      debug($, `claim_inbox failed for idle notice ${frame.message_id}: ${claimed.error ?? 'unknown'}`)
-      return
-    }
-    const count = typeof claimed.result.count === 'number' ? claimed.result.count : 0
-    if (count === 0) {
-      return
-    }
-    const claimedIds = extractClaimedIds(claimed.result, frame.message_id)
-    if (!isCurrentGen(gen) || S.isBusy || S.sessionId !== sessionId || handle !== S.bridge ||
-        claimedIds.some((id) => handle?.withdrawn?.has(id))) {
-      await rollbackClaim($, sessionId, claimedIds, claimer, 'idle notice delivery interrupted', handle)
-      if (isCurrentGen(gen) && S.sessionId === sessionId) {
-        S.hasPendingDeferred = true
-      }
-      return
-    }
-    const block = typeof claimed.result.formatted_block === 'string' ? claimed.result.formatted_block.trim() : ''
-    void submitPromptDetached($, block || notice, 'peer_idle_notice', { sessionId, claimedIds, claimer })
-    return
-  }
-  if (S.isBusy) {
-    if (S.pendingIdleNotices.length < MAX_PENDING_IDLE_NOTICES) {
-      S.pendingIdleNotices.push(notice)
-    }
-    return
-  }
-  void submitPromptDetached($, notice, 'peer_idle_notice')
+function handlePeerIdleNotice($: EngineInterface, frame: BridgePeerIdleNoticeFrame): void {
+  S.turnEndWake = { id: '', tries: 0 }
+  if (!S.isBusy) void wake($, formatWake(1, frame.target_harness, sessionRef(frame.target_session)))
 }
 
 async function handleTurnComplete($: EngineInterface, turnId?: string): Promise<void> {
-  const gen = S.bridgeGen
-  if (turnId && S.abortedTurnIds.has(turnId)) {
-    S.abortedTurnIds.delete(turnId)
-    return
-  }
-  if (S.isBusy || S.stopping) {
-    return
-  }
-
-  await sendBridgeCmd($, { cmd: 'presence', status: 'idle' })
-
-  if (S.isBusy || !isCurrentGen(gen)) {
-    return
-  }
-
-  const notices = S.pendingIdleNotices.splice(0, S.pendingIdleNotices.length)
-  const shouldClaim = S.hasPendingDeferred || S.unreadCount > 0
-  S.hasPendingDeferred = false
-
-  const parts: string[] = []
-  let claimedIds: string[] = []
+  if (turnId !== undefined && S.abortedTurnIds.delete(turnId)) return
+  if (S.isBusy || S.stopping) return
   const sessionId = S.sessionId
-  const handle = S.bridge
-  const claimer = 'claude-mod-turn-end'
+  await sendBridgeCmd($, { cmd: 'presence', status: 'idle' })
+  if (S.isBusy) return
+  // Mail can come between a turn's claim and its start, or not fit into that claim.
+  const waiting = await waitingMail($)
+  if (waiting === undefined || S.isBusy || S.stopping || S.sessionId !== sessionId) return
+  if (waiting === null) return lookAgainLater($)
+  // Newer mail can displace the first message from a claim, but one that never moves cannot be claimed.
+  // It gets two wakes, one more after a minute, then one per person's prompt until new mail comes.
+  const tries = waiting.firstId === S.turnEndWake.id ? S.turnEndWake.tries : 0
+  S.turnEndWake = { id: waiting.firstId, tries: tries + 1 }
+  if (tries === 2) return lookAgainLater($)
+  if (tries < 4) void wake($, waiting.wake)
+}
 
-  if (shouldClaim && sessionId !== '' && S.bridge !== null && S.bridgeState === 'connected') {
-    const claimed = await bridgeRpc(
-      $,
-      'claim_inbox',
-      {
-        session_id: sessionId,
-        priorities: ['now', 'next', 'later'],
-        claimer,
-        max_count: 10,
-        format_mode: 'idle',
-        wake_only: true,
-      },
-      RPC_TIMEOUT_MS,
-    )
-    if (claimed.ok && claimed.result) {
-      const count = typeof claimed.result.count === 'number' ? claimed.result.count : 0
-      // A full byte budget can leave another page even when the item count is small.
-      if (count > 0 && isCurrentGen(gen)) S.hasPendingDeferred = true
-      const block = typeof claimed.result.formatted_block === 'string' ? claimed.result.formatted_block.trim() : ''
-      if (count > 0 && block !== '') {
-        claimedIds = extractClaimedIds(claimed.result)
-        parts.push(block)
-      } else if (count > 0) {
-        await rollbackClaim($, sessionId, extractClaimedIds(claimed.result), claimer, 'empty claim response', handle)
-      }
-    } else if (isCurrentGen(gen)) {
-      S.hasPendingDeferred = true
-    }
-  }
-
-  if (S.isBusy || !isCurrentGen(gen) || S.sessionId !== sessionId || handle !== S.bridge ||
-      claimedIds.some((id) => handle?.withdrawn?.has(id))) {
-    if (claimedIds.length > 0) {
-      await rollbackClaim($, sessionId, claimedIds, claimer, 'turn-end delivery interrupted', handle)
-      if (isCurrentGen(gen) && S.sessionId === sessionId) {
-        S.hasPendingDeferred = true
-      }
-    }
-    if (isCurrentGen(gen) && S.sessionId === sessionId && notices.length > 0) {
-      const room = MAX_PENDING_IDLE_NOTICES - S.pendingIdleNotices.length
-      if (room > 0) {
-        S.pendingIdleNotices.unshift(...notices.slice(0, room))
-      }
-    }
-    return
-  }
-
-  for (const notice of notices) {
-    parts.push(notice)
-  }
-
-  if (parts.length === 0) {
-    return
-  }
-  void submitPromptDetached(
-    $,
-    parts.join('\n\n'),
-    'turn-end',
-    claimedIds.length > 0 ? { sessionId, claimedIds, claimer } : undefined,
-  )
+function lookAgainLater($: EngineInterface): void {
+  // A bridge that connects later replays all waiting mail.
+  if (S.bridge === null) return
+  S.recheckTimer ??= $.clock.after(RECHECK_MS, () => {
+    S.recheckTimer = null
+    if (!S.isBusy && !S.stopping) enqueueDelivery($, () => handleTurnComplete($))
+  })
 }
 
 function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: BridgeFrame): void {
@@ -578,12 +363,6 @@ function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: Brid
         waiter.timer?.cancel()
         S.pendingRpcs.delete(frame.req_id)
         waiter.resolve(frame)
-      } else {
-        const late = handle.lateClaims.get(frame.req_id)
-        handle.lateClaims.delete(frame.req_id)
-        if (late && frame.ok && frame.result) {
-          void rollbackClaim($, late.sessionId, extractClaimedIds(frame.result), late.claimer, 'late claim after RPC timeout')
-        }
       }
       return
     }
@@ -602,7 +381,6 @@ function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: Brid
       const token = typeof frame.session?.session_token === 'string' ? frame.session.session_token.trim() : ''
       S.privacyFence = fence
       S.sessionToken = token
-      handle.sessionToken = token
       if (fence !== '' && token !== '' && S.fencedBannerSentForSession !== S.sessionId) {
         S.bannerSentForSession = ''
       }
@@ -623,7 +401,7 @@ function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: Brid
       return
     }
     case 'peer_idle_notice': {
-      enqueueDelivery($, () => handlePeerIdleNotice($, frame))
+      handlePeerIdleNotice($, frame)
       return
     }
     case 'peer_message_status': {
@@ -631,9 +409,6 @@ function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: Brid
       return
     }
     case 'message_control': {
-      if (frame.message_id && (frame.action === 'cancel' || frame.action === 'supersede')) {
-        handle.withdrawn?.add(frame.message_id)
-      }
       debug($, `control ${frame.action ?? '?'} for ${frame.message_id ?? '?'}`)
       return
     }
@@ -657,33 +432,7 @@ function handleBridgeFrame($: EngineInterface, handle: BridgeHandle, frame: Brid
   }
 }
 
-async function recoverClaim($: EngineInterface, handle: BridgeHandle, claim: RollbackInfo, detail: string): Promise<void> {
-  const payload: Record<string, unknown> = {
-    session_id: claim.sessionId, message_ids: [...claim.claimedIds],
-    expected_claimer: claim.claimer, detail,
-  }
-  if (handle.sessionToken) payload.session_token = handle.sessionToken
-  try {
-    const { token } = await $.process.open({ argv: [...handle.argv, '--rollback-only'] })
-    try {
-      await $.process.send({ token, text: encodeBridgeCmd({
-        cmd: 'rpc', req_id: 'recovery', op: 'rollback_claim', payload, timeout: 1,
-      }) })
-      const piece = await $.process.read({ token })
-      if (!('exit' in piece) || piece.exit.code !== 0) debug($, 'claim recovery failed')
-    } finally {
-      await $.process.close({ token }).catch(() => undefined)
-    }
-  } catch (error) {
-    debug($, 'claim recovery failed', error)
-  }
-}
-
 function onBridgeClosed($: EngineInterface, handle: BridgeHandle, gen: number): void {
-  if (handle.abortingClaim) {
-    void recoverClaim($, handle, handle.abortingClaim, 'bridge closed during abort')
-    handle.abortingClaim = undefined
-  }
   handle.closed = true
   if (S.bridge === handle) {
     S.bridge = null
@@ -863,7 +612,7 @@ async function startBridge($: EngineInterface): Promise<void> {
       return
     }
 
-    const handle: BridgeHandle = { id: ++S.bridgeSeq, gen, argv, token: opened.token, closed: false, replaced: false, lateClaims: new Map() }
+    const handle: BridgeHandle = { id: ++S.bridgeSeq, gen, token: opened.token, closed: false, replaced: false }
     S.bridge = handle
 
     if (S.pendingHumanTurn) void sendHumanTurn($)
@@ -882,14 +631,11 @@ async function startBridge($: EngineInterface): Promise<void> {
 
 async function stopBridge($: EngineInterface): Promise<void> {
   S.stopping = true
-  const aborting = S.bridge?.abortingClaim
-  if (aborting && S.bridge) {
-    S.bridge.abortingClaim = undefined
-    await rollbackClaim($, aborting.sessionId, aborting.claimedIds, aborting.claimer, 'session ended during abort', S.bridge, 400)
-  }
   S.bridgeGen += 1
   S.reconnectTimer?.cancel()
   S.reconnectTimer = null
+  S.recheckTimer?.cancel()
+  S.recheckTimer = null
   const handle = S.bridge
   S.bridge = null
   S.bridgeState = 'disconnected'
@@ -1134,9 +880,9 @@ export const register: Register = (on) => {
       S.activeTurnId = null
       S.isBusy = false
       S.abortedTurnIds.clear()
-      S.hasPendingDeferred = false
+      S.wakePending = false
+      S.turnEndWake = { id: '', tries: 0 }
       S.pendingHumanTurn = null
-      S.pendingIdleNotices = []
       const rotGen = S.bridgeGen
       try {
         S.reconnectTimer = $.clock.after(50, () => {
@@ -1154,6 +900,7 @@ export const register: Register = (on) => {
 
   on('prompt.submit', ($, e, next) => {
     if (e.origin.kind === 'composer') {
+      S.turnEndWake.tries = Math.min(S.turnEndWake.tries, 3)
       void sendHumanTurn($)
     }
     if (
@@ -1178,6 +925,7 @@ export const register: Register = (on) => {
     }
     S.activeTurnId = e.turnId
     S.isBusy = true
+    S.wakePending = false
     void sendBridgeCmd($, { cmd: 'presence', status: 'busy' })
     return next(e)
   })

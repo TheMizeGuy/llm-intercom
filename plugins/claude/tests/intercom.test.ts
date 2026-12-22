@@ -6,21 +6,20 @@ import type { Child, ChildPiece, On, PromptOrigin } from 'claude-code'
 import { describe, expect, mock, test, type Engine, type MockClock } from 'claude-code/testing'
 
 import {
-  decideDeliveryAction,
   encodeBridgeCmd,
-  extractClaimedIds,
-  formatIdleNotice,
   formatInboxText,
   formatPeersText,
   formatSessionBanner,
   formatStatusText,
   formatToolResult,
+  formatWake,
   parseBridgeFrame,
   parseIntercomArgs,
   parsePolicyArgs,
   PLUGIN,
   sessionRef,
   splitNdjsonChunk,
+  STOPPED_TURN_NOTE,
 } from '../hooks/lib/intercom'
 import { register } from '../hooks/register'
 
@@ -104,6 +103,48 @@ function createWorld(over: Partial<World> = {}): World {
     closeAutoExitsBridge: true,
     ...over,
   }
+}
+
+type Mail = { id: string; priority?: string; quiet?: boolean; harness?: string; ref?: string; asks?: boolean }
+
+/** Answers peek_inbox from a live list, as the broker does; any other RPC goes unanswered. */
+function mailbox(waiting: Mail[]): World['rpcHandler'] {
+  return (op, payload, reqId) => {
+    if (op !== 'peek_inbox') return undefined
+    const priorities = payload.priorities as string[] | undefined
+    const seen = waiting.filter((m) => !(payload.wake_only && m.quiet) && (!priorities || priorities.includes(m.priority ?? 'next')))
+    const only = seen.length === 1 ? seen[0] : undefined
+    return {
+      event: 'rpc_result', req_id: reqId, ok: true,
+      result: {
+        messages: seen.map((m) => ({ message_id: m.id, priority: m.priority ?? 'next' })),
+        ...(only && payload.wake_source ? { wake_source: { harness: only.harness ?? 'codex', ref: only.ref ?? 'c8d9cf', expects_reply: only.asks === true } } : {}),
+      },
+    }
+  }
+}
+
+function deliverFrame(m: Mail): Record<string, unknown> {
+  return {
+    event: 'deliver',
+    message: { message_id: m.id, priority: m.priority ?? 'next', no_wake: m.quiet === true, expects_reply: m.asks === true, from_name: 'EVIL', summary: 'EVIL', text: 'EVIL' },
+    sender: { session_id: 'sess-123', harness: m.harness ?? 'codex', ref: m.ref ?? 'c8d9cf', name: 'EVIL' },
+  }
+}
+
+const rpcOps = (w: World): unknown[] => w.sentCmds.filter((c) => c.cmd === 'rpc').map((c) => c.op)
+const FROM_CODEX = 'Intercom wake: message from Codex [c8d9cf].'
+const STOPPED = `${FROM_CODEX}\n${STOPPED_TURN_NOTE}`
+
+async function readySession($: Engine, w: World, clock: MockClock): Promise<void> {
+  await startSession($, false)
+  await drain(clock, () => w.openedArgvs.length === 1)
+  ;(w.bridgeQueues?.[0] ?? w.bridge).pushStdout({ event: 'ready', session: { session_id: SESSION } })
+  await drain(clock)
+}
+
+async function completeTurn($: Engine, turnId: string, isAborted = false): Promise<void> {
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted, turnId, reason: isAborted ? 'aborted' : 'answer' })
 }
 
 async function drain(clock: MockClock, done?: () => boolean): Promise<void> {
@@ -258,13 +299,15 @@ describe('pure intercom helpers', () => {
     expect(splitNdjsonChunk('', line + 'x'.repeat(2048)).rest).toBe('')
   })
 
-  test('decideDeliveryAction routes all (isBusy, priority) combinations', () => {
-    expect(decideDeliveryAction(false, 'now')).toBe('claim_and_submit')
-    expect(decideDeliveryAction(false, 'next')).toBe('claim_and_submit')
-    expect(decideDeliveryAction(false, 'later')).toBe('claim_and_submit')
-    expect(decideDeliveryAction(true, 'now')).toBe('abort_and_submit')
-    expect(decideDeliveryAction(true, 'next')).toBe('defer_to_post_tool')
-    expect(decideDeliveryAction(true, 'later')).toBe('defer_to_turn_end')
+  test('formatWake is one line that carries nothing a peer chose', () => {
+    expect(formatWake(1, 'codex', 'abc123', true)).toBe('Intercom wake: message from Codex [abc123], reply requested.')
+    expect(formatWake(1, 'agy', 'abc123')).toBe('Intercom wake: message from Antigravity [abc123].')
+    expect(formatWake(1, 'claude', 'abc123', false)).toBe('Intercom wake: message from Claude Code [abc123].')
+    expect(formatWake(1, 'made\nup', 'abc123')).toBe('Intercom wake: message from Intercom [abc123].')
+    for (const ref of [undefined, '', 'x\ny', 'abc1234', 7]) {
+      expect(formatWake(1, 'codex', ref)).toBe('Intercom wake: 1 message is waiting.')
+    }
+    expect(formatWake(3, 'codex', 'abc123', true)).toBe('Intercom wake: 3 messages are waiting.')
   })
 
   test('peer and unread counts remain usable without an interactive surface', () => {
@@ -308,21 +351,9 @@ describe('pure intercom helpers', () => {
     expect(formatSessionBanner(SESSION, SESSION_REF, 'PrivateAlpha', 'tok_abc123')).toBe(
       `[intercom] session=${SESSION} ref=${SESSION_REF} harness=claude fence=PrivateAlpha token=tok_abc123`,
     )
-    expect(extractClaimedIds({ messages: [{ message_id: 'm1' }, { message_id: 'm2' }] })).toEqual(['m1', 'm2'])
-    expect(extractClaimedIds({}, 'fallback_1')).toEqual(['fallback_1'])
   })
 
   test('formatters emit plain, structured output without redundant plugin prefix', () => {
-    const notice = formatIdleNotice({
-      event: 'peer_idle_notice',
-      target_session: 'sess-123',
-      target_name: 'worker',
-      target_harness: 'codex',
-      orig_msg_id: 'm_1',
-    })
-    expect(notice).toBe(
-      '<peer-idle-notice peer="worker [c8d9cf]" harness="codex" session="sess-123" orig-msg-id="m_1">Peer worker [c8d9cf] (codex) is now idle.</peer-idle-notice>',
-    )
     const statusLine = formatStatusText({
       sessionId: SESSION,
       sessionRef: SESSION_REF,
@@ -334,6 +365,14 @@ describe('pure intercom helpers', () => {
     expect(statusLine).toBe('bridge=connected, session=abcdef12-000 [21aebf], policy=allow, peers=1, unread=0')
     expect(statusLine.startsWith(`${PLUGIN}:`)).toBe(false)
     expect(formatPeersText([], SESSION)).toBe('no other active peers.')
+    const twin = { name: 'app@main', harness: 'claude', status: 'idle', repo_root: '/r/app', git_branch: 'main' }
+    expect(formatPeersText([
+      { ...twin, session_id: 'sess-123', meta: { title: 'Fix\x1b[31m the\nparser' } },
+      { ...twin, session_id: SESSION, meta: {} },
+      { ...twin, session_id: 'sess-9', ref: 'aaaaaa', meta: { title: 7 } },
+    ], SESSION)).toBe('2 active peers:\n' +
+      '- app@main [c8d9cf] | title=Fix [31m the parser | harness=claude | status=idle\n' +
+      '- app@main [aaaaaa] | harness=claude | status=idle')
     expect(formatInboxText([])).toBe('inbox empty.')
     expect(formatToolResult('send', false, undefined, 'boom')).toBe('llm-intercom [send] error: boom')
   })
@@ -593,149 +632,106 @@ describe('bridge lifecycle and delivery routing', () => {
     await endSession($)
   })
 
-  test('cancel while aborting returns the claim without submitting the withdrawn body', async ($, on) => {
+  test('mail cancelled while its turn is being stopped claims nothing and the stopped work is still resumed', async ($, on) => {
     let release: (() => void) | undefined
+    const waiting: Mail[] = [{ id: 'urgent', priority: 'now' }]
     const w = createWorld({
       onTurnAbort: () => new Promise<void>((resolve) => { release = resolve }),
-      rpcHandler: (op, _payload, id) => ({
-        event: 'rpc_result', req_id: id, ok: true,
-        result: op === 'claim_inbox'
-          ? { count: 1, messages: [{ message_id: 'urgent' }], formatted_block: 'withdrawn' }
-          : { rolled_back: 0 },
-      }),
+      rpcHandler: mailbox(waiting),
     })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await readySession($, w, clock)
     await $.turn.start({ text: 'work', turnId: 't-urgent' })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'urgent', priority: 'now' } })
+    w.bridge.pushStdout(deliverFrame(waiting[0] as Mail))
     await drain(clock, () => release !== undefined)
+    waiting.length = 0
     w.bridge.pushStdout({ event: 'message_control', action: 'cancel', message_id: 'urgent' })
     await drain(clock)
     release?.()
-    await drain(clock, () => w.sentCmds.some((c) => c.op === 'rollback_claim'))
+    await drain(clock, () => w.submittedPrompts.length === 1)
     expect(w.abortedTurns).toEqual(['t-urgent'])
-    expect(w.sentCmds.find((c) => c.op === 'rollback_claim')?.payload).toMatchObject({
-      session_id: SESSION, message_ids: ['urgent'], expected_claimer: 'claude-mod-now',
-    })
-    expect(w.submittedPrompts).toEqual([])
-    await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't-urgent', reason: 'aborted' })
-    await drain(clock, () => w.sentCmds.some((c) => c.status === 'idle'))
-    expect(w.sentCmds.some((c) => c.status === 'idle')).toBe(true)
+    expect(w.submittedPrompts).toEqual([STOPPED])
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
     await endSession($)
   })
 
-  test('a prompt dropped after replacement releases its claim through the original session', async ($, on) => {
+  test('a wake dropped after replacement holds no claim and opens no second bridge', async ($, on) => {
     let drop: ((value: { drop: string }) => void) | undefined
     const w = createWorld({
       onPromptSubmit: () => new Promise<{ drop: string }>((resolve) => { drop = resolve }),
-      rpcHandler: (op, _payload, id) => ({
-        event: 'rpc_result', req_id: id, ok: true,
-        result: op === 'claim_inbox'
-          ? { count: 1, messages: [{ message_id: 'stale' }], formatted_block: 'message' }
-          : { rolled_back: 1 },
-      }),
+      rpcHandler: mailbox([{ id: 'stale' }]),
     })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'stale', priority: 'next' } })
+    await readySession($, w, clock)
+    w.bridge.pushStdout(deliverFrame({ id: 'stale' }))
     await drain(clock, () => drop !== undefined)
     w.bridge.pushStdout({ event: 'replaced' })
     await drain(clock)
     drop?.({ drop: 'closed' })
-    await drain(clock, () => w.sentCmds.some((cmd) => cmd.op === 'rollback_claim'))
-    expect(w.openedArgvs[1]).toContain('--rollback-only')
-    expect(w.sentCmds.find((cmd) => cmd.op === 'rollback_claim')?.payload).toMatchObject({
-      session_id: SESSION, message_ids: ['stale'], expected_claimer: 'claude-mod-idle',
-    })
+    await drain(clock)
+    expect(rpcOps(w)).toEqual([])
+    expect(w.openedArgvs.length).toBe(1)
     await endSession($)
   })
 
-  test('a late claim rolls back once and an unrelated late result cannot release mail', async ($, on) => {
-    const w = createWorld({
-      rpcHandler: (op, _payload, reqId) => op === 'rollback_claim'
-        ? { event: 'rpc_result', req_id: reqId, ok: true, result: { rolled_back: 1 } }
-        : undefined,
-    })
+  test('a peek answered after its timeout wakes nobody, and the next turn end asks again', async ($, on) => {
+    const w = createWorld()
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'late', priority: 'next' } })
-    await drain(clock, () => w.sentCmds.some((c) => c.op === 'claim_inbox'))
-    const reqId = w.sentCmds.find((c) => c.op === 'claim_inbox')?.req_id
+    await readySession($, w, clock)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    await completeTurn($, 't1')
+    await drain(clock, () => rpcOps(w).length === 1)
+    const reqId = w.sentCmds.find((c) => c.op === 'peek_inbox')?.req_id
     await clock.advance(5_001)
-    const late = {
-      event: 'rpc_result', req_id: reqId, ok: true,
-      result: { count: 1, messages: [{ message_id: 'late' }], formatted_block: 'late' },
-    }
+    const late = { event: 'rpc_result', req_id: reqId, ok: true, result: { messages: [{ message_id: 'late' }] } }
     w.bridge.pushStdout({ ...late, req_id: 'other' })
     w.bridge.pushStdout(late)
-    w.bridge.pushStdout(late)
     await drain(clock)
-    const rollbacks = w.sentCmds.filter((c) => c.op === 'rollback_claim')
-    expect(rollbacks.length).toBe(1)
-    expect(rollbacks[0]?.payload).toMatchObject({
-      session_id: SESSION, message_ids: ['late'], expected_claimer: 'claude-mod-idle',
-    })
     expect(w.submittedPrompts).toEqual([])
+    w.rpcHandler = mailbox([{ id: 'late' }])
+    await $.turn.start({ text: 'work', turnId: 't2' })
+    await completeTurn($, 't2')
+    await drain(clock, () => w.submittedPrompts.length === 1)
+    expect(w.submittedPrompts).toEqual([FROM_CODEX])
     await endSession($)
   })
 
-  test('bridge replacement during abort returns the claim over a separate connection', async ($, on) => {
+  test('bridge replacement during an abort still resumes the stopped session and claims nothing', async ($, on) => {
     let release: (() => void) | undefined
     const w = createWorld({
       onTurnAbort: () => new Promise<void>((resolve) => { release = resolve }),
-      rpcHandler: (op, _payload, id) => ({
-        event: 'rpc_result', req_id: id, ok: true,
-        result: op === 'claim_inbox'
-          ? { count: 1, messages: [{ message_id: 'old' }], formatted_block: 'old' }
-          : { rolled_back: 1 },
-      }),
+      rpcHandler: mailbox([{ id: 'old', priority: 'now' }]),
     })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await readySession($, w, clock)
     await $.turn.start({ text: 'work', turnId: 't1' })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'old', priority: 'now' } })
+    w.bridge.pushStdout(deliverFrame({ id: 'old', priority: 'now' }))
     await drain(clock, () => release !== undefined)
     w.bridge.pushStdout({ event: 'replaced' })
-    await drain(clock, () => w.sentCmds.some((cmd) => cmd.op === 'rollback_claim'))
-    release?.()
     await drain(clock)
-    expect(w.openedArgvs[1]).toContain('--rollback-only')
-    expect(w.sentCmds.find((cmd) => cmd.op === 'rollback_claim')?.payload).toMatchObject({
-      session_id: SESSION, message_ids: ['old'], expected_claimer: 'claude-mod-now',
-    })
-    expect(w.submittedPrompts).toEqual([])
+    release?.()
+    await drain(clock, () => w.submittedPrompts.length === 1)
+    expect(w.submittedPrompts).toEqual([STOPPED])
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
+    expect(w.openedArgvs.length).toBe(1)
     await endSession($)
   })
 
-  test('rotating during an abort rolls back the old claim and does not replay policy or queued work', async ($, on) => {
+  test('rotating during an abort wakes nobody in the new session and does not replay policy or queued work', async ($, on) => {
     let releaseAbort: (() => void) | undefined
     const oldBridge = makeBridgeQueue()
     const newBridge = makeBridgeQueue()
     const w = createWorld({
       bridgeQueues: [oldBridge, newBridge],
       onTurnAbort: () => new Promise<void>((resolve) => { releaseAbort = resolve }),
-      rpcHandler: (op, _payload, reqId) => ({
-        event: 'rpc_result', req_id: reqId, ok: true,
-        result: op === 'claim_inbox'
-          ? { count: 1, messages: [{ message_id: 'old' }], formatted_block: 'old session' }
-          : { rolled_back: 1 },
-      }),
+      rpcHandler: mailbox([{ id: 'old', priority: 'now' }, { id: 'queued', priority: 'now' }]),
     })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
+    await readySession($, w, clock)
     oldBridge.pushStdout({ event: 'ready', session: { session_id: SESSION, inbound_policy: 'hold' } })
     await $.turn.start({ text: 'work', turnId: 'old-turn' })
-    oldBridge.pushStdout({ event: 'deliver', message: { message_id: 'old', priority: 'now' } })
-    oldBridge.pushStdout({ event: 'deliver', message: { message_id: 'queued', priority: 'now' } })
+    oldBridge.pushStdout(deliverFrame({ id: 'old', priority: 'now' }))
+    oldBridge.pushStdout(deliverFrame({ id: 'queued', priority: 'now' }))
     await drain(clock, () => releaseAbort !== undefined)
     expect(w.abortedTurns).toEqual(['old-turn'])
     w.sessionId = 'new-session'
@@ -745,10 +741,7 @@ describe('bridge lifecycle and delivery routing', () => {
     newBridge.pushStdout({ event: 'ready', session: { session_id: w.sessionId } })
     releaseAbort?.()
     await drain(clock)
-    expect(w.sentCmds.find((c) => c.op === 'rollback_claim')?.payload).toMatchObject({
-      session_id: SESSION, message_ids: ['old'], expected_claimer: 'claude-mod-now',
-    })
-    expect(w.sentCmds.filter((c) => c.op === 'claim_inbox').length).toBe(1)
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
     expect(w.sentCmds.some((c) => c.cmd === 'presence' && c.inbound_policy !== undefined)).toBe(false)
     expect((await runPolicy($, '')).text).toContain('inbound policy is allow')
     expect(w.submittedPrompts).toEqual([])
@@ -847,279 +840,295 @@ describe('bridge lifecycle and delivery routing', () => {
     await endSession($)
   })
 
-  test('idle deliver claims message via RPC and wakes via $.prompt.submit; no_wake stays quiet', async ($, on) => {
-    const claimedPayloads: Record<string, unknown>[] = []
-    const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          claimedPayloads.push(payload)
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: 'm_idle' }],
-              formatted_block: '<cross-session-message message-id="m_idle">ping</cross-session-message>',
-            },
-          }
-        }
-        return undefined
-      },
-    })
+  test('idle deliver submits one wake line, claims nothing and shows no peer text; no_wake stays quiet', async ($, on) => {
+    const w = createWorld()
     const clock = wireStubs(on, w)
-
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-
-    // no_wake while idle must not wake
-    w.bridge.pushStdout({
-      event: 'deliver',
-      message: { message_id: 'm_quiet', priority: 'next', no_wake: true },
-    })
+    await readySession($, w, clock)
+    w.bridge.pushStdout(deliverFrame({ id: 'm_quiet', quiet: true }))
     await drain(clock)
-    expect(claimedPayloads).toEqual([])
     expect(w.submittedPrompts).toEqual([])
 
-    // Normal deliver while idle claims and wakes immediately
-    w.bridge.pushStdout({
-      event: 'deliver',
-      message: { message_id: 'm_idle', priority: 'next', no_wake: false },
-    })
+    w.bridge.pushStdout(deliverFrame({ id: 'm_idle', asks: true }))
     await drain(clock, () => w.submittedPrompts.length === 1)
-
-    expect(claimedPayloads).toEqual([
-      {
-        session_id: SESSION,
-        priorities: ['now', 'next', 'later'],
-        claimer: 'claude-mod-idle',
-        max_count: 1,
-        format_mode: 'idle',
-        message_ids: ['m_idle'],
-      },
-    ])
-    expect(w.submittedPrompts).toEqual(['<cross-session-message message-id="m_idle">ping</cross-session-message>'])
-
+    expect(w.submittedPrompts).toEqual(['Intercom wake: message from Codex [c8d9cf], reply requested.'])
+    expect(rpcOps(w)).toEqual([])
     await endSession($)
   })
 
-  test('busy + priority=now claims, aborts active turn, and submits prompt', async ($, on) => {
+  test('mail that comes before the wake turn starts adds no second prompt, and the turn end picks up what is left', async ($, on) => {
+    const waiting: Mail[] = [{ id: 'm1', priority: 'later' }, { id: 'm2', priority: 'later' }, { id: 'm3', priority: 'later' }]
     const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          expect(payload.claimer).toBe('claude-mod-now')
-          expect(payload.format_mode).toBe('busy')
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: 'm_urgent' }],
-              formatted_block: '<cross-session-message message-id="m_urgent" priority="now">STOP</cross-session-message>',
-            },
-          }
-        }
-        return undefined
-      },
+      rpcHandler: mailbox(waiting),
+      // When plugin prompts merge, only the last promise settles, so this one never does.
+      onPromptSubmit: () => new Promise<{ text: string }>(() => undefined),
     })
     const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    for (const m of waiting) w.bridge.pushStdout(deliverFrame(m))
+    await drain(clock)
+    expect(w.submittedPrompts).toEqual([FROM_CODEX])
+    expect(rpcOps(w)).toEqual([])
 
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await $.turn.start({ text: 'wake', turnId: 'wake-1' })
+    waiting.splice(0, 1)
+    await completeTurn($, 'wake-1')
+    await drain(clock, () => w.submittedPrompts.length === 2)
+    expect(w.submittedPrompts[1]).toBe('Intercom wake: 2 messages are waiting.')
+    await $.turn.start({ text: 'wake', turnId: 'wake-2' })
+    waiting.length = 0
+    await completeTurn($, 'wake-2')
+    await drain(clock)
+    expect(w.submittedPrompts.length).toBe(2)
+    await endSession($)
+  })
 
+  test('busy + priority=now stops the turn and wakes with the note that keeps the work going', async ($, on) => {
+    const w = createWorld({ rpcHandler: mailbox([{ id: 'm_urgent', priority: 'now' }, { id: 'm_next' }]) })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
     await $.turn.start({ text: 'work', turnId: 'turn-42' })
     await drain(clock, () => w.sentCmds.some((c) => c.cmd === 'presence' && c.status === 'busy'))
-
-    w.bridge.pushStdout({
-      event: 'deliver',
-      message: { message_id: 'm_urgent', priority: 'now' },
-    })
+    w.bridge.pushStdout(deliverFrame({ id: 'm_urgent', priority: 'now' }))
     await drain(clock, () => w.submittedPrompts.length === 1)
-
     expect(w.abortedTurns).toEqual(['turn-42'])
-    expect(w.submittedPrompts).toEqual([
-      '<cross-session-message message-id="m_urgent" priority="now">STOP</cross-session-message>',
-    ])
+    expect(w.submittedPrompts).toEqual([STOPPED])
+    expect(w.submittedPrompts[0]?.split('\n').length).toBe(2)
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
+    await endSession($)
+  })
 
+  test('busy + priority=now leaves the turn alone when the mail is gone or the turn is over', async ($, on) => {
+    const waiting: Mail[] = []
+    const w = createWorld({ rpcHandler: mailbox(waiting) })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    w.bridge.pushStdout(deliverFrame({ id: 'taken after a tool call', priority: 'now' }))
+    await drain(clock, () => rpcOps(w).length === 1)
+    expect(w.abortedTurns).toEqual([])
+
+    w.rpcHandler = undefined
+    w.bridge.pushStdout(deliverFrame({ id: 'm2', priority: 'now' }))
+    await drain(clock, () => rpcOps(w).length === 2)
+    await completeTurn($, 't1')
+    await $.turn.start({ text: 'next', turnId: 't2' })
+    const reqId = w.sentCmds.filter((c) => c.op === 'peek_inbox')[1]?.req_id
+    w.bridge.pushStdout({ event: 'rpc_result', req_id: reqId, ok: true, result: { messages: [{ message_id: 'm2' }] } })
+    await drain(clock)
+    expect(w.abortedTurns).toEqual([])
+    expect(w.submittedPrompts).toEqual([])
+    await endSession($)
+  })
+
+  test('a second priority=now message does not stop the same turn again', async ($, on) => {
+    const w = createWorld({ rpcHandler: mailbox([{ id: 'm1', priority: 'now' }, { id: 'm2', priority: 'now' }]) })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    w.bridge.pushStdout(deliverFrame({ id: 'm1', priority: 'now' }))
+    w.bridge.pushStdout(deliverFrame({ id: 'm2', priority: 'now' }))
+    await drain(clock, () => rpcOps(w).length === 2)
+    await drain(clock)
+    expect(w.abortedTurns).toEqual(['t1'])
+    expect(w.submittedPrompts).toEqual([`Intercom wake: 2 messages are waiting.\n${STOPPED_TURN_NOTE}`])
+    await completeTurn($, 't1', true)
+    await drain(clock)
+    expect(w.sentCmds.some((c) => c.status === 'idle')).toBe(false)
+    await endSession($)
+  })
+
+  test('a failed abort submits nothing and the turn end wakes instead', async ($, on) => {
+    const w = createWorld({
+      onTurnAbort: () => Promise.reject(new Error('not the running turn')),
+      rpcHandler: mailbox([{ id: 'm1', priority: 'now' }]),
+    })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    w.bridge.pushStdout(deliverFrame({ id: 'm1', priority: 'now' }))
+    await drain(clock, () => w.abortedTurns.length === 1)
+    expect(w.submittedPrompts).toEqual([])
+    await completeTurn($, 't1')
+    await drain(clock, () => w.submittedPrompts.length === 1)
+    expect(w.submittedPrompts).toEqual([FROM_CODEX])
     await endSession($)
   })
 
   test('a dropped replacement restores idle even if the aborted turn already completed', async ($, on) => {
     let drop: ((result: { drop: string }) => void) | undefined
+    const waiting: Mail[] = [{ id: 'urgent', priority: 'now' }]
     const w = createWorld({
       onPromptSubmit: () => new Promise<{ drop: string }>((resolve) => { drop = resolve }),
-      rpcHandler: (op, _payload, id) => ({
-        event: 'rpc_result', req_id: id, ok: true,
-        result: op === 'claim_inbox'
-          ? { count: 1, messages: [{ message_id: 'urgent' }], formatted_block: 'urgent' }
-          : { rolled_back: 1 },
-      }),
+      rpcHandler: mailbox(waiting),
     })
     const clock = wireStubs(on, w)
     await startSession($, false)
     await drain(clock, () => w.openedArgvs.length === 1)
     w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
     await $.turn.start({ text: 'work', turnId: 'original' })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'urgent', priority: 'now' } })
+    w.bridge.pushStdout(deliverFrame({ id: 'urgent', priority: 'now' }))
     await drain(clock, () => drop !== undefined)
+    waiting.length = 0
     await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 'original', reason: 'aborted' })
     await drain(clock)
     expect(w.sentCmds.some((c) => c.status === 'idle')).toBe(false)
     drop?.({ drop: 'cancelled' })
     await drain(clock, () => w.sentCmds.some((c) => c.status === 'idle'))
     expect(w.sentCmds.filter((c) => c.status === 'idle').length).toBe(1)
-    expect(w.sentCmds.find((c) => c.op === 'rollback_claim')?.payload).toMatchObject({ message_ids: ['urgent'] })
+    expect(w.submittedPrompts).toEqual([STOPPED])
     await endSession($)
   })
 
   test('a quiet message and its unread badge cannot start a turn on completion', async ($, on) => {
-    const w = createWorld({
-      rpcHandler: (_op, payload, id) => ({
-        event: 'rpc_result', req_id: id, ok: true,
-        result: payload.wake_only
-          ? { count: 0, messages: [] }
-          : { count: 1, messages: [{ message_id: 'quiet' }], formatted_block: 'quiet' },
-      }),
-    })
+    const w = createWorld({ rpcHandler: mailbox([{ id: 'quiet', priority: 'now', quiet: true }]) })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await readySession($, w, clock)
     await $.turn.start({ text: 'work', turnId: 'current' })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'quiet', priority: 'now', no_wake: true } })
+    w.bridge.pushStdout(deliverFrame({ id: 'quiet', priority: 'now', quiet: true }))
     w.bridge.pushStdout({ event: 'badge', peers: 1, unread: 1 })
     await drain(clock)
-    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 'current', reason: 'answer' })
-    await drain(clock, () => w.sentCmds.some((c) => c.op === 'claim_inbox'))
-    expect(w.sentCmds.find((c) => c.op === 'claim_inbox')?.payload).toMatchObject({ wake_only: true })
+    await completeTurn($, 'current')
+    await drain(clock, () => rpcOps(w).length === 1)
+    expect(w.sentCmds.find((c) => c.op === 'peek_inbox')?.payload).toMatchObject({ wake_only: true, wake_source: true })
     expect(w.abortedTurns).toEqual([])
     expect(w.submittedPrompts).toEqual([])
     await endSession($)
   })
 
-  test('a deferred claim continues across partial pages without another badge', async ($, on) => {
-    let pages = 0
-    const w = createWorld({
-      rpcHandler: (_op, _payload, id) => {
-        const messageId = 'p' + String(++pages)
-        return {
-          event: 'rpc_result', req_id: id, ok: true,
-          result: pages <= 2
-            ? { count: 1, messages: [{ message_id: messageId }], formatted_block: messageId }
-            : { count: 0, messages: [] },
-        }
-      },
-    })
+  test('mail left over from a full claim wakes again, but mail no claim can take does not wake for ever', async ($, on) => {
+    const waiting: Mail[] = [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }]
+    const w = createWorld({ rpcHandler: mailbox(waiting) })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-    for (const turnId of ['first', 'second', 'third']) {
+    await readySession($, w, clock)
+    for (const turnId of ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth']) {
       await $.turn.start({ text: 'work', turnId })
-      if (turnId === 'first') {
-        w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'p1', priority: 'later' } })
-        await drain(clock)
-      }
-      await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+      await completeTurn($, turnId)
+      await drain(clock)
+      if (waiting.length > 1) waiting.shift()
+    }
+    expect(w.submittedPrompts).toEqual([
+      'Intercom wake: 3 messages are waiting.', 'Intercom wake: 2 messages are waiting.', FROM_CODEX, FROM_CODEX, FROM_CODEX,
+    ])
+    await endSession($)
+  })
+
+  test('a message that newer mail pushed out of its claim wakes again, by itself after a minute if need be', async ($, on) => {
+    const waiting: Mail[] = [{ id: 'long-report' }]
+    const w = createWorld({ rpcHandler: mailbox(waiting) })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    for (const turnId of ['work', 'wake turn that read other mail', 'another']) {
+      await $.turn.start({ text: 'work', turnId })
+      await completeTurn($, turnId)
       await drain(clock)
     }
-    expect(w.submittedPrompts).toEqual(['p1', 'p2'])
-    expect(pages).toBe(3)
+    expect(w.submittedPrompts).toEqual([FROM_CODEX, FROM_CODEX])
+    await clock.advance(60_000)
+    await drain(clock)
+    expect(w.submittedPrompts.length).toBe(3)
+    await clock.advance(600_000)
+    await drain(clock)
+    expect(w.submittedPrompts.length).toBe(3)
+    await endSession($)
+  })
+
+  test('each prompt a person types gives stuck mail one more wake, and an idle notice counts as new mail', async ($, on) => {
+    const w = createWorld({ rpcHandler: mailbox([{ id: 'stuck' }]) })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    const turn = async (turnId: string) => {
+      await $.turn.start({ text: 'work', turnId })
+      await completeTurn($, turnId)
+      await drain(clock)
+    }
+    for (const turnId of ['1', '2', '3', '4', '5', '6']) await turn(turnId)
+    const before = w.submittedPrompts.length
+    for (const round of [1, 2]) {
+      await $.prompt.submit({ text: 'carry on', wait: false, origin: { kind: 'composer' } })
+      await turn('typed' + round)
+      await turn('its wake' + round)
+      expect(w.submittedPrompts.length).toBe(before + round)
+    }
+    await $.turn.start({ text: 'work', turnId: 'watching' })
+    w.bridge.pushStdout({ event: 'peer_idle_notice', target_session: 'sess-123', target_harness: 'agy', message_id: 'm_10' })
+    await drain(clock)
+    await completeTurn($, 'watching')
+    await drain(clock)
+    expect(w.submittedPrompts.length).toBe(before + 3)
+    await endSession($)
+  })
+
+  test('a look that fails is repeated by one timer, however many turns it failed at', async ($, on) => {
+    const w = createWorld({
+      rpcHandler: (op, _payload, reqId) => op === 'peek_inbox'
+        ? { event: 'rpc_result', req_id: reqId, ok: false, code: 'E_BUSY', error: 'busy' } : undefined,
+    })
+    const clock = wireStubs(on, w)
+    await readySession($, w, clock)
+    const looks = () => rpcOps(w).filter((op) => op === 'peek_inbox').length
+    for (const turnId of ['1', '2', '3', '4', '5']) {
+      await $.turn.start({ text: 'work', turnId })
+      await completeTurn($, turnId)
+      await drain(clock)
+    }
+    expect(looks()).toBe(5)
+    await clock.advance(60_000)
+    await drain(clock)
+    expect(looks()).toBe(6)
+    await clock.advance(60_000)
+    await drain(clock)
+    expect(looks()).toBe(7)
     await endSession($)
   })
 
   test('deferred updates from many peers continue beyond twelve consecutive turns', async ($, on) => {
-    let claims = 0
-    const w = createWorld({
-      rpcHandler: (_op, _payload, id) => {
-        const messageId = `message-${++claims}`
-        return {
-          event: 'rpc_result', req_id: id, ok: true,
-          result: { count: 1, messages: [{ message_id: messageId }], formatted_block: messageId },
-        }
-      },
-    })
+    const waiting: Mail[] = []
+    const w = createWorld({ rpcHandler: mailbox(waiting) })
     const clock = wireStubs(on, w)
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await readySession($, w, clock)
     for (let i = 1; i <= 17; i++) {
-      const turnId = `turn-${i}`
-      await $.turn.start({ text: 'work', turnId })
-      w.bridge.pushStdout({
-        event: 'deliver', message: { from_session: `peer-${i}`, message_id: `message-${i}`, priority: 'later' },
-      })
+      const mail = { id: `message-${i}`, priority: 'later' }
+      await $.turn.start({ text: 'work', turnId: `turn-${i}` })
+      waiting.splice(0, 1, mail)
+      w.bridge.pushStdout(deliverFrame(mail))
       await drain(clock)
-      await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+      expect(w.submittedPrompts.length).toBe(i - 1)
+      await completeTurn($, `turn-${i}`)
       await drain(clock, () => w.submittedPrompts.length === i)
-      expect(w.submittedPrompts[i - 1]).toBe(`message-${i}`)
+      expect(w.submittedPrompts.length).toBe(i)
     }
     await endSession($)
   })
 
-  test('busy + next/later defers mid-turn and drains on turn.complete; subagent turns are ignored', async ($, on) => {
-    const claims: string[] = []
-    const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          claims.push(String(payload.claimer))
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: 'm_later' }],
-              formatted_block: '<cross-session-message message-id="m_later" priority="later">fyi</cross-session-message>',
-            },
-          }
-        }
-        return undefined
-      },
-    })
+  test('busy + next/later and idle notices wait for the turn end, which wakes once; subagent turns are ignored', async ($, on) => {
+    const waiting: Mail[] = []
+    const w = createWorld({ rpcHandler: mailbox(waiting) })
     const clock = wireStubs(on, w)
-
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-    await drain(clock)
+    await readySession($, w, clock)
 
     // Subagent turn.start/turn.complete must not flip main-loop busy state or send presence
     await $.turn.start({ text: 'sub', turnId: 'sub-1', agentId: 'agent-7' })
     await $.turn.complete({ answer: 'done', durationMs: 10, isAborted: false, turnId: 'sub-1', agentId: 'agent-7', reason: 'answer' })
     await drain(clock)
     expect(w.sentCmds.filter((c) => c.cmd === 'presence')).toEqual([])
+    expect(rpcOps(w)).toEqual([])
 
-    // Main-loop turn starts
     await $.turn.start({ text: 'main', turnId: 'turn-main' })
     await drain(clock, () => w.sentCmds.some((c) => c.cmd === 'presence' && c.status === 'busy'))
-
-    // next and later while busy must NOT abort or claim immediately
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_next', priority: 'next' } })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_later', priority: 'later' } })
-    w.bridge.pushStdout({
-      event: 'peer_idle_notice',
-      target_session: 'sess-123',
-      target_name: 'codex-1',
-      target_harness: 'codex',
-    })
+    waiting.push({ id: 'm_next' }, { id: 'm_later', priority: 'later' }, { id: 'm_idle', priority: 'later' })
+    w.bridge.pushStdout(deliverFrame({ id: 'm_next' }))
+    w.bridge.pushStdout(deliverFrame({ id: 'm_later', priority: 'later' }))
+    w.bridge.pushStdout({ event: 'peer_idle_notice', target_session: 'sess-123', target_harness: 'codex', message_id: 'm_idle' })
     await drain(clock)
     expect(w.abortedTurns).toEqual([])
-    expect(claims).toEqual([])
+    expect(rpcOps(w)).toEqual([])
     expect(w.submittedPrompts).toEqual([])
 
-    // When main-loop turn completes, presence=idle + drain + queued idle notice fire
-    await $.turn.complete({ answer: 'finished', durationMs: 25, isAborted: false, turnId: 'turn-main', reason: 'answer' })
+    await completeTurn($, 'turn-main')
     await drain(clock, () => w.submittedPrompts.length === 1)
-
     expect(w.sentCmds.some((c) => c.cmd === 'presence' && c.status === 'idle')).toBe(true)
-    expect(claims).toEqual(['claude-mod-turn-end'])
-    expect(w.submittedPrompts[0]).toContain('<cross-session-message message-id="m_later" priority="later">fyi</cross-session-message>')
-    expect(w.submittedPrompts[0]).toContain('<peer-idle-notice peer="codex-1 [c8d9cf]"')
-
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
+    expect(w.submittedPrompts).toEqual(['Intercom wake: 3 messages are waiting.'])
     await endSession($)
   })
 
@@ -1160,26 +1169,21 @@ describe('bridge lifecycle and delivery routing', () => {
     await endSession($)
   })
 
-  test('peer_idle_notice while idle wakes immediately via $.prompt.submit', async ($, on) => {
+  test('peer_idle_notice while idle wakes with the peer it is about', async ($, on) => {
     const w = createWorld()
     const clock = wireStubs(on, w)
-
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-
+    await readySession($, w, clock)
     w.bridge.pushStdout({
       event: 'peer_idle_notice',
       target_session: 'sess-123',
-      target_name: 'agy-reviewer',
+      target_name: 'EVIL',
       target_harness: 'agy',
       orig_msg_id: 'm_9',
+      message_id: 'm_10',
     })
     await drain(clock, () => w.submittedPrompts.length === 1)
-    expect(w.submittedPrompts[0]).toBe(
-      '<peer-idle-notice peer="agy-reviewer [c8d9cf]" harness="agy" session="sess-123" orig-msg-id="m_9">Peer agy-reviewer [c8d9cf] (agy) is now idle.</peer-idle-notice>',
-    )
-
+    expect(w.submittedPrompts).toEqual(['Intercom wake: message from Antigravity [c8d9cf].'])
+    expect(rpcOps(w)).toEqual([])
     await endSession($)
   })
 
@@ -1270,52 +1274,30 @@ describe('bridge lifecycle and delivery routing', () => {
     expect(w.closedCount).toBe(1)
   })
 
-  test('abortedTurnIds suppresses stale turn.complete presence:idle and drain even across turn.start reordering', async ($, on) => {
-    const claims: string[] = []
-    const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          claims.push(String(payload.claimer))
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: 'm_now_1' }],
-              formatted_block: '<cross-session-message message-id="m_now_1" priority="now">URGENT</cross-session-message>',
-            },
-          }
-        }
-        return undefined
-      },
-    })
+  test('abortedTurnIds suppresses stale turn.complete presence:idle and wake even across turn.start reordering', async ($, on) => {
+    const w = createWorld({ rpcHandler: mailbox([{ id: 'm_now_1', priority: 'now' }, { id: 'm_later', priority: 'later' }]) })
     const clock = wireStubs(on, w)
-
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
-    await drain(clock)
+    await readySession($, w, clock)
 
     await $.turn.start({ text: 'work', turnId: 'turn-old' })
     await drain(clock, () => w.sentCmds.some((c) => c.cmd === 'presence' && c.status === 'busy'))
 
-    // Queue a deferred message too so a bogus turn-end drain would be immediately visible.
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_later', priority: 'later' } })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_now_1', priority: 'now' } })
+    // Queue a deferred message too so a bogus turn-end wake would be immediately visible.
+    w.bridge.pushStdout(deliverFrame({ id: 'm_later', priority: 'later' }))
+    w.bridge.pushStdout(deliverFrame({ id: 'm_now_1', priority: 'now' }))
     await drain(clock, () => w.submittedPrompts.length === 1)
 
     expect(w.abortedTurns).toEqual(['turn-old'])
-    expect(claims).toEqual(['claude-mod-now'])
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
 
     // New turn starts BEFORE aborted turn-old's turn.complete arrives!
     await $.turn.start({ text: 'urgent-turn', turnId: 'turn-new' })
     await $.turn.complete({ answer: '', durationMs: 5, isAborted: true, turnId: 'turn-old', reason: 'aborted' })
     await drain(clock)
 
-    // Stale turn.complete for turn-old must NOT send presence:idle and must NOT drain inbox!
+    // Stale turn.complete for turn-old must NOT send presence:idle and must NOT look for mail!
     expect(w.sentCmds.filter((c) => c.cmd === 'presence' && c.status === 'idle')).toEqual([])
-    expect(claims).toEqual(['claude-mod-now'])
+    expect(rpcOps(w)).toEqual(['peek_inbox'])
 
     // Also verify a normal turn.complete bails if a newer turn has already started (S.isBusy === true).
     const idleCountBefore = w.sentCmds.filter((c) => c.cmd === 'presence' && c.status === 'idle').length
@@ -1332,23 +1314,7 @@ describe('bridge lifecycle and delivery routing', () => {
     let releaseFirst: ((v: { text: string }) => void) | undefined
     let submitCalls = 0
     const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          const ids = (payload.message_ids as string[] | undefined) ?? ['m_x']
-          const id = ids[0] ?? 'm_x'
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: id }],
-              formatted_block: `<cross-session-message message-id="${id}">msg ${id}</cross-session-message>`,
-            },
-          }
-        }
-        return undefined
-      },
+      rpcHandler: mailbox([{ id: 'm_2', priority: 'now' }]),
       onPromptSubmit: (text) => {
         submitCalls += 1
         if (submitCalls === 1) {
@@ -1367,81 +1333,40 @@ describe('bridge lifecycle and delivery routing', () => {
     await drain(clock)
 
     // First idle deliver triggers a hanging prompt.submit.
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_1', priority: 'next' } })
+    w.bridge.pushStdout(deliverFrame({ id: 'm_1' }))
     await drain(clock, () => w.submittedPrompts.length === 1)
 
     // Start a turn, then send a priority=now while the first prompt.submit promise is STILL unsettled.
     await $.turn.start({ text: 'running', turnId: 'turn-block' })
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_2', priority: 'now' } })
+    w.bridge.pushStdout(deliverFrame({ id: 'm_2', priority: 'now' }))
     await drain(clock, () => w.submittedPrompts.length === 2)
 
     expect(w.abortedTurns).toEqual(['turn-block'])
-    expect(w.submittedPrompts[1]).toContain('m_2')
+    expect(w.submittedPrompts[1]).toBe(STOPPED)
 
     releaseFirst?.({ text: 'done' })
     await drain(clock)
     await endSession($)
   })
 
-  test('prompt.submit failure or drop rolls back claimed messages via rollback_claim RPC', async ($, on) => {
-    const rollbacks: Record<string, unknown>[] = []
-    let mode: 'reject' | 'drop' = 'reject'
-    const w = createWorld({
-      rpcHandler: (op, payload, reqId) => {
-        if (op === 'claim_inbox') {
-          const ids = (payload.message_ids as string[] | undefined) ?? ['m_fail']
-          return {
-            event: 'rpc_result',
-            req_id: reqId,
-            ok: true,
-            result: {
-              count: 1,
-              messages: [{ message_id: ids[0] }],
-              formatted_block: `<cross-session-message message-id="${ids[0]}">body</cross-session-message>`,
-            },
-          }
-        }
-        if (op === 'rollback_claim') {
-          rollbacks.push(payload)
-          return { event: 'rpc_result', req_id: reqId, ok: true, result: { rolled_back: 1 } }
-        }
-        return undefined
-      },
-      onPromptSubmit: () => {
-        if (mode === 'reject') {
-          return Promise.reject(new Error('host rejected submit'))
-        }
-        return { drop: 'busy' }
-      },
-    })
+  test('a wake that fails or is dropped looks for mail twice more and then waits', async ($, on) => {
+    const waiting: Mail[] = [{ id: 'm1' }]
+    let answer: () => Promise<{ text: string } | { drop: string }> = () => Promise.reject(new Error('host rejected submit'))
+    const w = createWorld({ rpcHandler: mailbox(waiting), onPromptSubmit: () => answer() })
     const clock = wireStubs(on, w)
-
-    await startSession($, false)
-    await drain(clock, () => w.openedArgvs.length === 1)
-    w.bridge.pushStdout({ event: 'ready', session: { session_id: SESSION } })
+    await readySession($, w, clock)
+    w.bridge.pushStdout(deliverFrame({ id: 'm1' }))
     await drain(clock)
+    await drain(clock)
+    expect(w.submittedPrompts).toEqual([FROM_CODEX, FROM_CODEX, FROM_CODEX])
 
-    // 1. Rejection rolls back claimed message
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_rej', priority: 'next' } })
-    await drain(clock, () => rollbacks.length === 1)
-    expect(rollbacks[0]).toEqual({
-      session_id: SESSION,
-      message_ids: ['m_rej'],
-      expected_claimer: 'claude-mod-idle',
-      detail: 'prompt.submit failed',
-    })
-
-    // 2. Drop result also rolls back claimed message
-    mode = 'drop'
-    w.bridge.pushStdout({ event: 'deliver', message: { message_id: 'm_drop', priority: 'next' } })
-    await drain(clock, () => rollbacks.length === 2)
-    expect(rollbacks[1]).toEqual({
-      session_id: SESSION,
-      message_ids: ['m_drop'],
-      expected_claimer: 'claude-mod-idle',
-      detail: 'prompt.submit failed',
-    })
-
+    // An empty claim blocks its prompt. Mail that came after that claim must still wake.
+    answer = () => { answer = async () => ({ text: '' }); waiting.splice(0, 1, { id: 'm3', harness: 'agy' }); return Promise.resolve({ drop: 'blocked' }) }
+    w.bridge.pushStdout(deliverFrame({ id: 'm2' }))
+    await drain(clock)
+    await drain(clock)
+    expect(w.submittedPrompts.slice(3)).toEqual([FROM_CODEX, 'Intercom wake: message from Antigravity [c8d9cf].'])
+    expect(rpcOps(w).every((op) => op === 'peek_inbox')).toBe(true)
     await endSession($)
   })
 

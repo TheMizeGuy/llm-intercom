@@ -33,7 +33,11 @@ if _THIS_DIR not in sys.path:
 
 import client as iclient  # noqa: E402
 import protocol as proto  # noqa: E402
+import server  # noqa: E402
 import store as istore  # noqa: E402
+from broker import _walk_ancestors  # noqa: E402
+from test_adversarial import IsolatedBroker  # noqa: E402
+from test_cli_identity import AgentProcess  # noqa: E402
 
 SERVER_SCRIPT = os.path.join(_THIS_DIR, "server.py")
 CLI_SCRIPT = os.path.join(_INTERCOM_DIR, "cli.py")
@@ -219,7 +223,7 @@ class StubBroker:
                 if harness_filter and s.get("harness") != harness_filter:
                     continue
                 spid = int(s.get("pid") or 0)
-                if spid > 1 and proto.is_ancestor_pid(spid, peer_pid):
+                if spid in _walk_ancestors(peer_pid)[0]:
                     matched.append(s)
             if len(matched) == 1:
                 sess = matched[0]
@@ -227,7 +231,7 @@ class StubBroker:
                 if sess.get("session_token"):
                     out_rc["session_token"] = sess["session_token"]
                 return out_rc
-            return {"session": None}
+            return {"session": None, "ambiguous": True} if matched else {"session": None}
 
         if op == "register":
             with self._store_lock:
@@ -287,6 +291,7 @@ class StubBroker:
                     repo_only=bool(req.get("repo_only", False)),
                     harness=req.get("harness"),
                     scope_id=req.get("scope_id"),
+                    show_titles=True,
                 )
             res: Dict[str, Any] = {"peers": peers}
             if req.get("formatted"):
@@ -836,7 +841,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertIn('untrusted="true"', txt)
             self.assertIn(f"backend [{proto.session_ref('sess-codex-1')}]", txt)
             self.assertIn("harness=codex", txt)
-            self.assertIn("tier=daemon-wake", txt)
+            self.assertNotIn("tier=", txt)
             self.assertIn("model=example-model", txt)
             self.assertNotIn("frontend [", txt)
             self.assertNotIn("old-agy", txt)
@@ -910,7 +915,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertIn("delivery=queued", send_txt)
             self.assertIn("state=queued", send_txt)
 
-            # Idempotent replay succeeds with note (identical payload including no_wake + notify_when_idle)
+            # Idempotent replay says the message was already sent (identical payload including no_wake + notify_when_idle)
             replay_res = mcp.call_tool(
                 "intercom_send_message",
                 {
@@ -925,7 +930,7 @@ class IntercomMCPServerTest(unittest.TestCase):
                 },
             )
             self.assertFalse(replay_res.get("isError", False), f"Unexpected replay error: {replay_res}")
-            self.assertIn("idempotent replay", _text_of(replay_res))
+            self.assertIn("Already sent earlier", _text_of(replay_res))
 
             # Mutating notify_when_idle on same message_id fails with E_MESSAGE_ID_REUSE
             bad_replay = mcp.call_tool(
@@ -955,7 +960,7 @@ class IntercomMCPServerTest(unittest.TestCase):
                 },
             )
             self.assertFalse(demoted_res.get("isError", False))
-            self.assertIn("demoted=late_reply", _text_of(demoted_res))
+            self.assertIn("demoted=late_reply: no open question has that reply_to ID", _text_of(demoted_res))
 
             # 4. intercom_configure_session updates alias, status, status_detail (NOT inbound_policy)
             #    and sends via_mcp=True defense-in-depth flag on broker presence call.
@@ -1317,7 +1322,7 @@ class IntercomMCPServerTest(unittest.TestCase):
 
     def test_concurrent_shared_process_disambiguation(self) -> None:
         """Two active sessions in the same cwd sharing ONE server.py process:
-        - Omitting from_session MUST fail with explicit disambiguation isError=True.
+        - Omitting from_session MUST fail on every tool that acts for a session.
         - Passing distinct from_session IDs concurrently succeeds with zero bleed.
         """
         self.client.register(
@@ -1347,9 +1352,11 @@ class IntercomMCPServerTest(unittest.TestCase):
 
         mcp = self._start_mcp(cwd=self.dir_shared)
         try:
-            # 1. Omitting from_session on EVERY tool MUST return explicit disambiguation error
+            # 1. Without from_session a shared host lists anonymously and acts for nobody
+            anonymous = _text_of(mcp.call_tool("intercom_list_peers", {"cwd": self.dir_shared}))
+            self.assertIn(f"alpha [{ref_a}]", anonymous)
+            self.assertIn(f"beta [{ref_b}]", anonymous)
             ambiguous_calls = [
-                ("intercom_list_peers", {"cwd": self.dir_shared}),
                 (
                     "intercom_send_message",
                     {"cwd": self.dir_shared, "to": "gamma", "message": "should-fail"},
@@ -1368,14 +1375,12 @@ class IntercomMCPServerTest(unittest.TestCase):
                 res = mcp.call_tool(tool_name, args)
                 self.assertTrue(
                     res.get("isError"),
-                    f"{tool_name} should fail when 2 active sessions share cwd",
+                    f"{tool_name} should fail when 2 active sessions share this host",
                 )
                 txt = _text_of(res)
                 self.assertIn("from_session", txt)
                 self.assertNotIn("sess-alpha-1111", txt)
                 self.assertNotIn("sess-beta-2222", txt)
-                self.assertIn(f"alpha [{ref_a}] (codex, busy)", txt)
-                self.assertIn(f"beta [{ref_b}] (codex, idle)", txt)
 
             # Confirm gamma received ZERO messages from the rejected ambiguous sends
             gamma_empty = mcp.call_tool(
@@ -1463,13 +1468,15 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mcp.raw_stdout_errors, [])
 
-    def test_unique_cwd_zero_cwd_ephemeral_privacy_fence_and_env(self) -> None:
+    def test_cwd_is_no_identity_ephemeral_privacy_fence_and_env(self) -> None:
+        elsewhere = 1  # launchd: alive, and never an ancestor match
         self.client.register(
             session_id="sess-solo",
             harness="codex",
             cwd=self.dir_other,
             name="solo-worker",
             status="idle",
+            session_pid=elsewhere,
         )
         # Use a nonexistent synthetic path under the fenced project name so git/fs is never touched
         fenced_synthetic_dir = os.path.join(
@@ -1482,6 +1489,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             cwd=fenced_synthetic_dir,
             name="fenced-peer",
             status="idle",
+            session_pid=elsewhere,
         )
         fenced_tok1 = fenced_reg1["session"]["session_token"]
         fenced_reg2 = self.client.register(
@@ -1490,6 +1498,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             cwd=fenced_synthetic_dir,
             name="fenced-worker",
             status="idle",
+            session_pid=elsewhere,
         )
         fenced_tok2 = fenced_reg2["session"]["session_token"]
         # Two sessions of DIFFERENT harnesses in dir_shared to test LLM_INTERCOM_HARNESS narrowing
@@ -1499,6 +1508,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             cwd=self.dir_shared,
             name="shared-codex",
             status="idle",
+            session_pid=elsewhere,
         )
         self.client.register(
             session_id="sess-shared-claude",
@@ -1506,25 +1516,20 @@ class IntercomMCPServerTest(unittest.TestCase):
             cwd=self.dir_shared,
             name="shared-claude",
             status="idle",
+            session_pid=elsewhere,
         )
 
         mcp = self._start_mcp(extra_env={"LLM_INTERCOM_HARNESS": "codex"})
         try:
-            # 1a. Exactly 1 active session in dir_other resolves unambiguously without from_session
-            cfg = mcp.call_tool(
-                "intercom_configure_session",
-                {"cwd": self.dir_other, "status_detail": "resolved-by-cwd"},
-            )
-            self.assertFalse(cfg.get("isError", False))
-            self.assertIn("sess-solo", _text_of(cfg))
-
-            # 1b. LLM_INTERCOM_HARNESS=codex narrows dir_shared to the unique codex session
-            cfg_h = mcp.call_tool(
-                "intercom_configure_session",
-                {"cwd": self.dir_shared, "status_detail": "narrowed-by-harness"},
-            )
-            self.assertFalse(cfg_h.get("isError", False))
-            self.assertIn("sess-shared-codex", _text_of(cfg_h))
+            # 1a. The only session in a directory (1b: the only one of this harness) is not thereby the caller
+            for cwd in (self.dir_other, self.dir_shared):
+                for tool, extra in (("intercom_configure_session", {"status_detail": "adopted"}),
+                                    ("intercom_check_inbox", {})):
+                    res = mcp.call_tool(tool, {"cwd": cwd, **extra})
+                    self.assertTrue(res.get("isError"), f"{tool} adopted a session by cwd")
+                    self.assertIn("from_session", _text_of(res))
+            for sid in ("sess-solo", "sess-shared-codex"):
+                self.assertIsNone(self.broker.store.get_session(sid)["status_detail"])
 
             # 1c. session_id alias works; conflicting from_session + session_id errors
             alias_ok = mcp.call_tool(
@@ -1544,7 +1549,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             )
             self.assertTrue(conflict.get("isError"))
 
-            # 2. 0 active sessions in dir_empty:
+            # 2. An unregistered host:
             #    - intercom_list_peers proceeds as anonymous scoped viewer & enforces privacy fence
             anon_list = mcp.call_tool("intercom_list_peers", {"cwd": self.dir_empty})
             self.assertFalse(anon_list.get("isError", False))
@@ -1701,7 +1706,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertFalse(fenced_ask_resp.get("isError", False))
             self.assertIn("fenced answer!", _text_of(fenced_ask_resp))
 
-            #    - intercom_send_message with 0 sessions in dir_empty registers ephemeral mcp-codex-<8hex>
+            #    - intercom_send_message from an unregistered host registers ephemeral mcp-codex-<8hex>
             eph_send = mcp.call_tool(
                 "intercom_send_message",
                 {
@@ -1731,7 +1736,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             )
             self.assertIn("reply back to ephemeral", _text_of(eph_inbox))
 
-            #    - check_inbox / configure_session with 0 sessions in dir_empty2 return clear isError
+            #    - check_inbox / configure_session return a clear isError
             self.assertTrue(
                 mcp.call_tool("intercom_check_inbox", {"cwd": self.dir_empty2}).get("isError")
             )
@@ -1746,8 +1751,8 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(mcp.raw_stdout_errors, [])
 
-        # 3. Env var resolution takes precedence over LLM-supplied from_session
-        mcp_env = self._start_mcp(extra_env={"CODEX_THREAD_ID": "sess-solo"})
+        # 3. An explicit session binding takes precedence over LLM-supplied from_session
+        mcp_env = self._start_mcp(extra_env={"LLM_INTERCOM_SESSION_ID": "sess-solo"})
         try:
             res_env = mcp_env.call_tool(
                 "intercom_configure_session", {"status_detail": "via-env"}
@@ -1893,7 +1898,7 @@ class IntercomMCPServerTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(mcp_fenced.raw_stdout_errors, [])
 
-            # 3. Fallback when broker does not support resolve_caller (E_UNKNOWN_OP)
+            # 3. A broker without resolve_caller (E_UNKNOWN_OP) still needs from_session, not a cwd match
             self.broker.support_resolve_caller = False
             self.client.register(
                 session_id="sess-cwd-fallback",
@@ -1905,12 +1910,17 @@ class IntercomMCPServerTest(unittest.TestCase):
             )
             mcp_fb = self._start_mcp(cwd=self.dir_other)
             try:
-                fb_cfg = mcp_fb.call_tool(
-                    "intercom_configure_session",
-                    {"cwd": self.dir_other, "status_detail": "cwd-fallback-ok"},
+                by_cwd = mcp_fb.call_tool(
+                    "intercom_configure_session", {"cwd": self.dir_other, "status_detail": "adopted"}
                 )
-                self.assertFalse(fb_cfg.get("isError", False), f"Unexpected error: {fb_cfg}")
-                self.assertIn("sess-cwd-fallback", _text_of(fb_cfg))
+                self.assertTrue(by_cwd.get("isError"))
+                self.assertIn("from_session", _text_of(by_cwd))
+                named = mcp_fb.call_tool(
+                    "intercom_configure_session",
+                    {"from_session": "sess-cwd-fallback", "status_detail": "named-ok"},
+                )
+                self.assertFalse(named.get("isError", False), f"Unexpected error: {named}")
+                self.assertIn("named-ok", _text_of(named))
             finally:
                 rc, _ = mcp_fb.close()
                 self.assertEqual(rc, 0)
@@ -1977,7 +1987,7 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertIn(f"from_session={sender}", _text_of(failure))
             self.broker.drop_response_for = None
             retry = mcp.call_tool("intercom_send_message", dict(args, from_session=sender))
-            self.assertIn("idempotent replay", _text_of(retry))
+            self.assertIn("Already sent earlier", _text_of(retry))
             messages = self.client.claim_inbox("recipient")["messages"]
             self.assertEqual([m["message_id"] for m in messages], ["lost-send"])
 
@@ -1997,6 +2007,85 @@ class IntercomMCPServerTest(unittest.TestCase):
             self.assertIn("E_BROKER_UNAVAILABLE", _text_of(failure))
             self.assertIn(f"from_session={asker}", _text_of(failure))
             self.assertIn("message_id", _text_of(failure))
+        finally:
+            mcp.close()
+
+    def test_lost_response_names_the_id_that_makes_a_retry_safe(self) -> None:
+        self.client.register(session_id="sender", harness="agy", cwd=self.dir_shared)
+        self.client.register(session_id="recipient", harness="claude", cwd=self.dir_other)
+        mcp = self._start_mcp()
+        try:
+            args = {"from_session": "sender", "to": "recipient", "message": "only once"}
+            self.broker.drop_response_for = "send"
+            text = _text_of(mcp.call_tool("intercom_send_message", args))
+            self.assertIn("may have been delivered", text)
+            minted = re.search(r"message_id=(msg_\w+)", text)
+            self.assertIsNotNone(minted, text)
+            assert minted is not None
+            self.broker.drop_response_for = None
+            retry = mcp.call_tool("intercom_send_message", dict(args, message_id=minted.group(1)))
+            self.assertIn("Already sent earlier", _text_of(retry))
+            self.assertEqual(len(self.client.claim_inbox("recipient")["messages"]), 1)
+        finally:
+            mcp.close()
+
+        dead = MCPProcessClient(socket_path=os.path.join(self.tmp_dir, "missing.sock"), cwd=self.tmp_dir,
+                                extra_env={"LLM_INTERCOM_SESSION_ID": "sender"})
+        try:
+            for tool in ("intercom_send_message", "intercom_ask"):
+                refused = dead.call_tool(tool, {"to": "recipient", "message": "never left"})
+                self.assertTrue(refused.get("isError"))
+                self.assertIn("Nothing was sent", _text_of(refused))
+                self.assertNotIn("message_id=", _text_of(refused))
+        finally:
+            dead.close()
+
+    def test_closed_sessions_are_capped_and_live_ones_never_cut(self) -> None:
+        for i in range(5):
+            self.client.register(session_id=f"live-{i}", harness="codex", cwd=self.dir_other, name=f"live{i}")
+        with self.broker._store_lock:
+            for i in range(120):
+                self.broker.store.register_session(
+                    session_id=f"closed-{i}", harness="agy", cwd=self.dir_other, pid=1, peer_uid=os.getuid(),
+                    name=f"closed{i}", status="disconnected",
+                )
+        self.client.register(session_id="viewer", harness="claude", cwd=self.dir_shared)
+        mcp = self._start_mcp()
+        try:
+            text = _text_of(mcp.call_tool(
+                "intercom_list_peers", {"from_session": "viewer", "include_disconnected": True}))
+            for i in range(5):
+                self.assertIn(f"live{i} [", text)
+            self.assertIn("closed119 [", text)
+            self.assertNotIn("closed0 [", text)
+            self.assertEqual(text.count("status=disconnected"), 20)
+            self.assertIn("+100 more disconnected", text)
+        finally:
+            mcp.close()
+
+    def test_find_accepts_every_label_the_list_shows(self) -> None:
+        self.client.register(session_id="viewer", harness="claude", cwd=self.dir_shared)
+        for sid, title in (("one", "Merge train & release"), ("two", "Fix the reaper")):
+            self.client.register(session_id=sid, harness="claude", cwd=self.dir_other, name="repo@main",
+                                 meta={"title": title})
+        mcp = self._start_mcp()
+        try:
+            listed = _text_of(mcp.call_tool("intercom_list_peers", {"from_session": "viewer"}))
+            title = re.search(r"title=(Merge[^|]+?) \|", listed)
+            self.assertIsNotNone(title, listed)
+            assert title is not None
+            ref = proto.session_ref("one")
+            for label in (title.group(1), "merge TRAIN & release", ref, f"repo@main [{ref}]"):
+                found = mcp.call_tool("intercom_send_message", {
+                    "from_session": "viewer", "to": "@find", "session_name": label,
+                })
+                self.assertFalse(found.get("isError"), _text_of(found))
+                self.assertIn(f"[{ref}]", _text_of(found))
+                self.assertNotIn(proto.session_ref("two"), _text_of(found))
+            missing = mcp.call_tool("intercom_send_message", {
+                "from_session": "viewer", "to": "@find", "session_name": "no such title",
+            })
+            self.assertIn("E_TARGET_NOT_FOUND", _text_of(missing))
         finally:
             mcp.close()
 
@@ -2101,7 +2190,6 @@ class IntercomMCPServerTest(unittest.TestCase):
             mcp.close()
 
     def test_cli_reply_id_retries_implicit_recipient(self) -> None:
-        from test_adversarial import IsolatedBroker
         with IsolatedBroker() as env:
             cli = env.client()
             for sid in ("sender", "recipient"):
@@ -2348,6 +2436,261 @@ class IntercomMCPServerTest(unittest.TestCase):
             rc, _ = mcp_dead.close()
             self.assertEqual(rc, 0)
             self.assertEqual(mcp_dead.raw_stdout_errors, [])
+
+
+class RealBrokerTest(unittest.TestCase):
+    """Identity, delivery truth and lost answers, against broker.py and real process ancestry."""
+
+    def setUp(self) -> None:
+        self.broker = IsolatedBroker()
+        self.addCleanup(self.broker.cleanup)
+        self.client = self.broker.client()
+
+    def _agent(self) -> AgentProcess:
+        agent = AgentProcess(self.broker)
+        self.addCleanup(agent.close)
+        return agent
+
+    def _call(
+        self, agent: AgentProcess, tool: str, args: Optional[Dict[str, Any]] = None,
+        meta: Optional[Dict[str, str]] = None, **env: str,
+    ) -> Dict[str, Any]:
+        """One tools/call through an MCP server that runs as a child of this agent."""
+        params: Dict[str, Any] = {"name": tool, "arguments": args or {}}
+        if meta is not None:
+            params["_meta"] = meta
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        # Keep stdin open until the reply: at EOF the server gives a running call only one more second.
+        exchange = ("import subprocess,sys; p=subprocess.Popen(sys.argv[1:],stdin=-1,stdout=-1); "
+                    "p.stdin.write(sys.stdin.buffer.read()); p.stdin.flush(); "
+                    "sys.stdout.write(p.stdout.readline().decode()); p.stdin.close(); p.wait()")
+        done = agent.run([sys.executable, "-B", "-c", exchange, sys.executable, "-B", SERVER_SCRIPT],
+                         env=env, stdin=json.dumps(request) + "\n")
+        return json.loads(done["out"])["result"]
+
+    def _unread(self, session_id: str) -> List[str]:
+        return [m["text"] for m in self.client.peek_inbox(session_id)["messages"]]
+
+    def test_agy_subagent_cannot_take_the_main_sessions_mail(self) -> None:
+        agy = self._agent()
+        agy.register("main", "agy")
+        self._agent().register("peer")
+        self.client.send("peer", "main", "for the main session")
+        prefix = "antigravity.google/"
+        subagents = (
+            {prefix + "conversation_id": "sub", prefix + "root_conversation_id": "main"},
+            {prefix + "parent_conversation_id": "main"},
+        )
+        for meta in subagents:
+            for env in ({"LLM_INTERCOM_HARNESS": "agy"}, {}):
+                for tool, args in (("intercom_check_inbox", {}), ("intercom_check_inbox", {"from_session": "main"}),
+                                   ("intercom_configure_session", {"status": "idle"})):
+                    refused = self._call(agy, tool, args, meta, **env)
+                    self.assertTrue(refused.get("isError"), (tool, meta, env))
+                    self.assertIn("Only the main session", _text_of(refused))
+        sent = self._call(agy, "intercom_send_message", {"to": "peer", "message": "from a subagent"}, subagents[0])
+        self.assertFalse(sent.get("isError"), _text_of(sent))
+
+        # Without the caller's ID the server cannot tell the two apart, so a claim has to name its session.
+        for meta in ({}, {prefix + "root_conversation_id": "main"}):
+            unknown = self._call(agy, "intercom_check_inbox", {}, meta, LLM_INTERCOM_HARNESS="agy")
+            self.assertTrue(unknown.get("isError"))
+            self.assertIn("from_session", _text_of(unknown))
+        self.assertEqual(self._unread("main"), ["for the main session"])
+        main = {prefix + "conversation_id": "main", prefix + "root_conversation_id": "main"}
+        self.assertIn("for the main session", _text_of(
+            self._call(agy, "intercom_check_inbox", {}, main, LLM_INTERCOM_HARNESS="agy")))
+        self.client.send("peer", "main", "a second one")
+        self.assertIn("a second one", _text_of(
+            self._call(agy, "intercom_check_inbox", {"from_session": "main"}, LLM_INTERCOM_HARNESS="agy")))
+
+    def test_codex_subagent_cannot_take_the_roots_mail(self) -> None:
+        codex = self._agent()
+        codex.register("root", "codex")
+        self._agent().register("peer")
+        self.client.send("peer", "root", "for the root")
+        child = {"threadId": "child", "sessionId": "root"}
+        for tool, args in (("intercom_check_inbox", {}), ("intercom_check_inbox", {"from_session": "root"}),
+                           ("intercom_configure_session", {"status": "idle"})):
+            refused = self._call(codex, tool, args, child, LLM_INTERCOM_HARNESS="codex")
+            self.assertTrue(refused.get("isError"), tool)
+            self.assertIn("Only the main session", _text_of(refused))
+        self.assertEqual(self._unread("root"), ["for the root"])
+        root = {"threadId": "root", "sessionId": "root"}
+        self.assertIn("for the root", _text_of(
+            self._call(codex, "intercom_check_inbox", {}, root, LLM_INTERCOM_HARNESS="codex")))
+
+    def test_inherited_harness_variable_does_not_name_the_caller(self) -> None:
+        claude = self._agent()
+        claude.register("claude-1")
+        other = self._agent()
+        other.register("agy-a", "agy")
+        other.register("codex-a", "codex")
+        for sid in ("claude-1", "agy-a", "codex-a"):
+            self.client.send("agy-a" if sid != "agy-a" else "claude-1", sid, f"for {sid}")
+        inherited = {"ANTIGRAVITY_CONVERSATION_ID": "agy-a", "CODEX_THREAD_ID": "codex-a",
+                     "LLM_INTERCOM_HARNESS": "claude"}
+        got = _text_of(self._call(claude, "intercom_check_inbox", {}, **inherited))
+        self.assertIn("for claude-1", got)
+        self.assertEqual(self._unread("agy-a") + self._unread("codex-a"), ["for agy-a", "for codex-a"])
+        named = self._call(claude, "intercom_check_inbox", {"from_session": "claude-1"}, **inherited)
+        self.assertFalse(named.get("isError"), _text_of(named))
+        bound = self._call(claude, "intercom_check_inbox", {"from_session": "claude-1"},
+                           LLM_INTERCOM_SESSION_ID="agy-a", LLM_INTERCOM_HARNESS="claude")
+        self.assertIn("mismatch with bound session environment", _text_of(bound))
+
+    def test_session_started_from_another_of_its_harness_is_itself(self) -> None:
+        outer, inner = self._agent(), self._agent()
+        outer.register("outer", "codex")
+        inner.register("inner", "codex")
+        self.client.send("inner", "outer", "for the outer")
+        self.client.send("outer", "inner", "for the inner")
+        inherited = {"CODEX_THREAD_ID": "outer", "LLM_INTERCOM_HARNESS": "codex"}
+        for args in ({}, {"from_session": "inner"}):
+            got = _text_of(self._call(inner, "intercom_check_inbox", args, **inherited))
+            self.assertNotIn("for the outer", got)
+            self.assertNotIn("mismatch", got)
+        self.assertEqual((self._unread("outer"), self._unread("inner")), (["for the outer"], []))
+
+    def test_rate_limited_send_is_not_called_a_question(self) -> None:
+        refused = iclient.IntercomClientError("E_RATE_LIMITED", "Rate limit exceeded", {"retryable": True})
+        text = _text_of(server._outbound_error(refused, server.ResolvedIdentity("s", "env", "/"), "msg_1"))
+        self.assertIn("This call did nothing", text)
+        self.assertNotIn("question", text)
+
+    def test_sharing_a_directory_does_not_lend_an_identity(self) -> None:
+        dropped, neighbour, stranger = self._agent(), self._agent(), self._agent()
+        dropped.register("dropped")
+        neighbour.register("neighbour")
+        self.client.send("dropped", "neighbour", "for the neighbour")
+        self.client.unregister("dropped")
+        for host in (dropped, stranger):
+            claimed = self._call(host, "intercom_check_inbox")
+            self.assertTrue(claimed.get("isError"))
+            self.assertIn("from_session", _text_of(claimed))
+        self.assertEqual(self._unread("neighbour"), ["for the neighbour"])
+        listed = self._call(stranger, "intercom_list_peers")
+        self.assertIn("viewer=anonymous", _text_of(listed))
+        sent = self._call(stranger, "intercom_send_message", {"to": "neighbour", "message": "from a stranger"})
+        self.assertIn("from_session=mcp-other-", _text_of(sent))
+        senders = {m["text"]: m["from_session"] for m in self.client.peek_inbox("neighbour")["messages"]}
+        self.assertTrue(senders["from a stranger"].startswith("mcp-other-"))
+
+    def test_shared_host_cannot_name_a_session_of_another_process(self) -> None:
+        agy = self._agent()
+        agy.register("agy-a", "agy")
+        agy.register("agy-b", "agy")
+        self._agent().register("claude-1")
+        self.client.send("agy-a", "claude-1", "for claude-1")
+        for tool, args in (("intercom_check_inbox", {}), ("intercom_configure_session", {"name": "renamed"}),
+                           ("intercom_send_message", {"to": "agy-b", "message": "as claude-1"})):
+            refused = self._call(agy, tool, {"from_session": "claude-1", **args})
+            self.assertTrue(refused.get("isError"), tool)
+            self.assertIn("E_FORBIDDEN", _text_of(refused))
+        self.assertEqual(self._unread("claude-1"), ["for claude-1"])
+        self.assertEqual(self._unread("agy-b"), [])
+
+    def test_send_result_says_what_became_of_the_message(self) -> None:
+        sender = self._agent()
+        sender.register("sender")
+        self._agent().register("peer", "agy", name="peer-name")
+
+        def send(**args: Any) -> List[str]:
+            text = _text_of(self._call(sender, "intercom_send_message", {"to": "peer", **args}))
+            lines = text.splitlines()
+            self.assertRegex(lines[0], r"^Sent message msg_\w+ to peer-name \[")
+            self.assertRegex(lines[1], r"^delivery=\w+ \| state=\w+$")
+            return lines
+
+        self.assertIn("mid-turn", send(message="while busy")[2])
+        self.client.presence("peer", status="idle")
+        self.assertIn("cannot be woken", send(message="while idle")[2])
+        self.client.claim_inbox("peer")
+        plain = self.client.send("peer", "sender", "no reply needed")
+        self.client.claim_inbox("sender")
+        self.assertNotIn("demoted", "\n".join(send(message="thanks", reply_to=plain["message_id"])))
+        lapsed = self.client.send("peer", "sender", "an ask", expects_reply=True, ask_timeout_ms=1000)
+        self.client.call("cancel", {"from_session": "peer", "message_id": lapsed["message_id"]})
+        late = send(message="too late", reply_to=lapsed["message_id"])
+        self.assertIn("demoted=late_reply: no open question has that reply_to ID (its asker stopped waiting, it was already answered, or the ID is wrong); sent as an ordinary message.", late)
+        self.client.unregister("peer")
+        self.assertIn("NOT read", send(message="after it closed")[2])
+
+    def test_ask_cut_by_a_broker_restart_says_how_to_go_on_waiting(self) -> None:
+        self.client.register(session_id="asker", harness="codex", cwd=self.broker.unfenced_cwd)
+        self.client.register(session_id="peer", harness="agy", cwd=self.broker.unfenced_cwd, status="busy")
+        mcp = MCPProcessClient(self.broker.native_sock, cwd=self.broker.unfenced_cwd)
+        try:
+            question = {"name": "intercom_ask", "arguments": {
+                "from_session": "asker", "to": "peer", "message": "ready?", "timeout_seconds": 30}}
+            _, pending = mcp.send_request_async("tools/call", question)
+            self._wait_for(lambda: self._unread("peer"))
+            assert self.broker.proc is not None
+            self.broker.proc.terminate()
+            text = _text_of(pending.get(timeout=5)["result"])
+            self.assertIn("E_BROKER_SHUTDOWN", text)
+            again = re.search(r"repeat the question unchanged with message_id=(msg_\w+)", text)
+            self.assertIsNotNone(again, text)
+            assert again is not None
+            self.broker.proc.wait(timeout=5)
+            self.broker.start_broker()
+            question["arguments"]["message_id"] = again.group(1)
+            _, pending = mcp.send_request_async("tools/call", question)
+            asked = self.client.claim_inbox("peer")["messages"]
+            self.assertEqual([m["message_id"] for m in asked], [again.group(1)])
+            self.client.send("peer", "asker", "ready", reply_to=again.group(1))
+            self.assertIn("ready", _text_of(pending.get(timeout=5)["result"]))
+        finally:
+            mcp.close()
+
+    def test_answer_racing_a_cancelled_ask_is_shown_or_kept(self) -> None:
+        self.client.register(session_id="asker", harness="codex", cwd=self.broker.unfenced_cwd)
+        mcp = MCPProcessClient(self.broker.native_sock, cwd=self.broker.unfenced_cwd)
+        try:
+            for trial, delay in enumerate((0.0, 0.02, 0.02, 0.04, 0.06, 0.2)):
+                peer = f"peer-{trial}"
+                self.client.register(session_id=peer, harness="agy", cwd=self.broker.unfenced_cwd, status="busy")
+                rid, pending = mcp.send_request_async("tools/call", {"name": "intercom_ask", "arguments": {
+                    "from_session": "asker", "to": peer, "message": f"q{trial}", "timeout_seconds": 20}})
+                self._wait_for(lambda: self._unread(peer))
+                asked = self.client.claim_inbox(peer)["messages"][0]["message_id"]
+                mcp.notify("notifications/cancelled", {"requestId": rid})
+                time.sleep(delay)
+                self.client.send(peer, "asker", f"answer {trial}", reply_to=asked)
+                time.sleep(0.4)
+                shown = [_text_of(pending.get_nowait()["result"])] if not pending.empty() else []
+                kept = [m["text"] for m in self.client.claim_inbox("asker")["messages"]]
+                self.assertEqual(sum(f"answer {trial}" in t for t in shown + kept), 1, (delay, shown, kept))
+
+            # The same holds for a question taken up again with its ID.
+            again = {"name": "intercom_ask", "arguments": {
+                "from_session": "asker", "to": "peer-1", "message": "resumed", "message_id": "again", "timeout_seconds": 20}}
+            self.client.send("asker", "peer-1", "resumed", message_id="again", expects_reply=True)
+            rid, pending = mcp.send_request_async("tools/call", again)
+            self._wait_for(lambda: self.client.doctor()["runtime"]["pending_asks"] == 1)
+            self.client.claim_inbox("peer-1")
+            mcp.notify("notifications/cancelled", {"requestId": rid})
+            self.client.send("peer-1", "asker", "answer again", reply_to="again")
+            time.sleep(0.4)
+            shown = [_text_of(pending.get_nowait()["result"])] if not pending.empty() else []
+            kept = [m["text"] for m in self.client.claim_inbox("asker")["messages"]]
+            self.assertEqual(sum("answer again" in t for t in shown + kept), 1, (shown, kept))
+
+            rid, pending = mcp.send_request_async("tools/call", {"name": "intercom_ask", "arguments": {
+                "from_session": "asker", "to": "peer-0", "message": "shown", "timeout_seconds": 20}})
+            self._wait_for(lambda: self._unread("peer-0"))
+            asked = self.client.claim_inbox("peer-0")["messages"][0]["message_id"]
+            self.client.send("peer-0", "asker", "an answer on time", reply_to=asked)
+            self.assertIn("an answer on time", _text_of(pending.get(timeout=5)["result"]))
+            self.assertEqual(self.client.claim_inbox("asker")["messages"], [])
+        finally:
+            mcp.close()
+
+    def _wait_for(self, condition: Any) -> None:
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition never held")
+            time.sleep(0.02)
 
 
 if __name__ == "__main__":

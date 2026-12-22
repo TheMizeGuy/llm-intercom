@@ -129,8 +129,7 @@ class BrokerDeliveryTests(unittest.TestCase):
 
     def test_failed_ask_response_leaves_answer_claimable_once(self) -> None:
         waiter = self.start_ask()
-        # Break only the return path so the broker still has a pending waiter.
-        waiter.sock.shutdown(socket.SHUT_RD)
+        # Stay connected and never read. macOS reports success for a write after SHUT_RD.
         self.assertEqual(self.client.doctor()["runtime"]["pending_asks"], 1)
         sent = self.client.reply("peer", "a" * proto.MAX_TEXT_BYTES, reply_to="q1")
         deadline = time.monotonic() + 2.0
@@ -141,6 +140,7 @@ class BrokerDeliveryTests(unittest.TestCase):
         answers = self.client.claim_inbox("caller")["messages"]
         self.assertEqual([m["message_id"] for m in answers], [sent["message_id"]])
         self.assertEqual(self.client.claim_inbox("caller")["count"], 0)
+        waiter.close()
 
     def test_answer_recovery_does_not_leave_a_duplicate_for_the_hook(self) -> None:
         self.client.send(**self.question, expects_reply=True)

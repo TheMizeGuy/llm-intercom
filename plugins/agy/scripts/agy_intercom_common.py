@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -37,9 +38,22 @@ def socket_path() -> str:
     return raw if raw else proto.NATIVE_SOCKET_PATH
 
 
-def is_root_conversation(conv_id: str) -> bool:
-    root = (os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
-    return (not root) or (root == conv_id)
+def is_root_conversation(conv_id: str, payload: Optional[Dict[str, Any]] = None) -> bool:
+    payload = payload or {}
+    root = payload.get("rootConversationId") or os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or ""
+    if str(root).strip():
+        return str(root).strip() == conv_id
+    return not payload.get("parentConversationId")
+
+
+def latch_root_fence(payload: Dict[str, Any]) -> None:
+    """A subagent working in a private folder makes its main session private too."""
+    root = str(payload.get("rootConversationId") or "").strip()
+    paths = extract_workspace_paths(payload)
+    fenced = [p for p in (extract_cwd(payload, paths), *paths) if proto.may_be_fenced(p)]
+    if root and fenced:
+        cli = intercom_client.IntercomClient(socket_path=socket_path(), timeout=0.45, auto_start=False)
+        cli.presence(root, cwd=fenced[0], fence_paths=fenced)
 
 
 def safe_conv_id(conv_id: str) -> str:
@@ -49,6 +63,27 @@ def safe_conv_id(conv_id: str) -> str:
 
 def find_agy_pid() -> int:
     return proto.find_ancestor_pid(["agy", "antigravity", "language_server", "electron"])
+
+
+def is_headless(agy_pid: int) -> bool:
+    """True for a one-shot `agy --print` run: a print flag, and none of the discovery files interactive runs write."""
+    try:
+        args = subprocess.run(
+            ["ps", "-ww", "-o", "args=", "-p", str(agy_pid)], capture_output=True, text=True, timeout=1.0
+        ).stdout.split()
+        if not any(a.split("=", 1)[0] in ("-p", "--print", "--prompt") for a in args):
+            return False
+        for path in glob.glob(os.path.join(proto.HOME, ".gemini", "*", "daemon", "*.json")):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    found = json.load(fh)
+            except (OSError, ValueError):
+                continue  # another process's file, removed or half written
+            if isinstance(found, dict) and found.get("pid") == agy_pid:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def state_path(conv_id: str, artifact_dir: Optional[str] = None) -> str:
@@ -66,6 +101,7 @@ def default_state() -> Dict[str, Any]:
         "last_input_hash": "",
         "relay_spawned": False,
         "stop_continuations": 0,
+        "headless": False,
     }
 
 
@@ -77,6 +113,7 @@ def _sanitize_state(raw: Any) -> Dict[str, Any]:
     if isinstance(last_hash, str):
         out["last_input_hash"] = last_hash[:128]
     out["relay_spawned"] = bool(raw.get("relay_spawned", False))
+    out["headless"] = bool(raw.get("headless", False))
     try:
         out["stop_continuations"] = max(0, int(raw.get("stop_continuations", 0)))
     except (TypeError, ValueError):
@@ -216,7 +253,7 @@ def latch_workspace_fence(
 ) -> None:
     paths = extract_workspace_paths(payload)
     cwd = extract_cwd(payload, paths)
-    if proto.classify_privacy_fence(cwd, paths):
+    if proto.may_be_fenced(cwd, paths):
         # A project can become private after invocation zero, including on the last step.
         cli.register(
             session_id=conv_id, harness="agy", status="busy", session_pid=find_agy_pid(),

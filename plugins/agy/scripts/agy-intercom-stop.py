@@ -2,9 +2,10 @@
 """Antigravity Stop hook for LLM Intercom.
 
 On normal completion (NO_TOOL_CALL) when not already in a Stop continuation
-(and under the continuation cap), atomically claims any messages that arrived
-during final synthesis and continues the turn while staying busy. Only marks
-session presence idle on paths that actually end the turn (`{}`).
+(and under the continuation cap, and not in a one-shot run), atomically claims
+any messages that arrived during final synthesis and continues the turn while
+staying busy. Only marks session presence idle on paths that actually end the
+turn (`{}`).
 """
 from __future__ import annotations
 
@@ -43,7 +44,8 @@ def main() -> int:
             return 0
 
         conv_id = str(payload.get("conversationId") or "").strip()
-        if not conv_id or not common.is_root_conversation(conv_id):
+        if not conv_id or not common.is_root_conversation(conv_id, payload):
+            common.latch_root_fence(payload)
             common.emit_json({})
             return 0
 
@@ -62,7 +64,8 @@ def main() -> int:
         if termination_reason == "NO_TOOL_CALL" and not continuation_active:
             state = common.load_state(conv_id, artifact_dir)
             stop_continuations = int(state.get("stop_continuations") or 0)
-            if stop_continuations < MAX_STOP_CONTINUATIONS:
+            # A one-shot run's final answer is its output; mail here would replace it.
+            if stop_continuations < MAX_STOP_CONTINUATIONS and not state["headless"]:
                 if common.emit_claim(cli, conv_id, "agy-stop", ("now", "next", "later"), False, wake_only=True):
                     state["stop_continuations"] = stop_continuations + 1
                     common.save_state(conv_id, state, artifact_dir)

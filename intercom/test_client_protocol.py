@@ -1,9 +1,12 @@
 """Boundary regressions for the synchronous client and native framing."""
 import errno
+import hashlib
+import json
 import os
 import runpy
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -73,6 +76,104 @@ class ProtocolTests(unittest.TestCase):
                "LLM_INTERCOM_OTHER_SECRET": "test"}
         self.assertEqual(proto.build_clean_subprocess_env(src, extra={"LLM_INTERCOM_SESSION_TOKEN": "test"}),
                          {"PATH": "/bin", "LLM_INTERCOM_SOCKET": "custom"})
+
+
+class ScratchpadFenceTests(unittest.TestCase):
+    OWNER, NUMBER = "22222222-2222-4222-8222-222222222222", "694215130027"
+    CHILD, CHILD_NUMBER = "11111111-1111-4111-8111-111111111111", "785234142740"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = os.path.realpath(temp.name)
+        self.roots = [os.path.join(home, "work", name) for name in ("private-a", "private_b", "Private.C")]
+        env = mock.patch.dict(os.environ, {"HOME": home, "LLM_INTERCOM_FENCES": json.dumps(self.roots)})
+        env.start()
+        self.addCleanup(env.stop)
+        module = runpy.run_path(proto.__file__)
+        self.classify, self.slug = module["classify_privacy_fence"], module["_project_slug"]
+        self.private_slug, self.label = self.slug(self.roots[0]), self.classify(self.roots[0])
+        self.projects = os.path.join(home, ".claude", "projects")
+
+    def add_transcript(self, slug, session_id):
+        folder = os.path.join(self.projects, slug)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, session_id + ".jsonl")
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0)
+        return folder
+
+    @staticmethod
+    def scratchpad(number, *parts):
+        return os.path.join("/private/tmp/claude-1/s", number, *parts)
+
+    def test_fenced_owner(self):
+        for root in self.roots:
+            with self.subTest(root=os.path.basename(root)):
+                session_id = "session-" + os.path.basename(root)
+                digest = hashlib.sha256(session_id.encode()).digest()
+                number = "%012d" % (int.from_bytes(digest[:8], "big") % 10**12)
+                self.add_transcript(self.slug(root), session_id)
+                self.assertEqual(self.classify(self.scratchpad(number, "scratchpad")), self.classify(root))
+
+    def test_number_matches_the_folder_claude_code_makes(self):
+        self.add_transcript(self.private_slug, self.OWNER)
+        self.assertEqual(self.classify(self.scratchpad(self.NUMBER, "scratchpad")), self.label)
+
+    def test_fenced_worktree_and_subfolder_owner(self):
+        for suffix in ("--claude-worktrees-fix", "-app"):
+            with self.subTest(suffix=suffix):
+                folder = self.add_transcript(self.private_slug + suffix, self.OWNER)
+                self.assertEqual(self.classify(self.scratchpad(self.NUMBER, "scratchpad")), self.label)
+                os.rename(folder, os.path.join(self.projects, "-elsewhere" + suffix))
+                self.assertIsNone(self.classify(self.scratchpad(self.NUMBER, "scratchpad")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "case-insensitive on APFS only")
+    def test_fenced_owner_folder_in_another_case(self):
+        self.add_transcript(self.private_slug.upper(), self.OWNER)
+        self.assertEqual(self.classify(self.scratchpad(self.NUMBER, "scratchpad").upper()), self.label)
+
+    def test_session_started_in_a_fenced_scratchpad_passes_the_fence_on(self):
+        self.add_transcript(self.private_slug, self.OWNER)
+        slug = self.scratchpad(self.NUMBER, "scratchpad", "probe").replace("/", "-")
+        self.add_transcript(slug, self.CHILD)
+        self.assertEqual(self.classify(self.scratchpad(self.CHILD_NUMBER, "scratchpad")), self.label)
+
+    def test_ordinary_owner_and_unknown_number_stay_unfenced(self):
+        self.add_transcript(self.private_slug, self.OWNER)
+        self.add_transcript(self.private_slug + "2", self.CHILD)
+        self.assertIsNone(self.classify(self.scratchpad(self.CHILD_NUMBER, "scratchpad")))
+        self.assertIsNone(self.classify(self.scratchpad("000000000000", "scratchpad")))
+        self.assertIsNone(self.classify(self.scratchpad(self.NUMBER + "0", "scratchpad")))
+
+    def test_every_path_under_the_scratchpad(self):
+        self.add_transcript(self.private_slug, self.OWNER)
+        for parts in ((), ("scratchpad", "a", "b"), ("scratchpad", "x", ".."), ("tasks",)):
+            with self.subTest(parts=parts):
+                self.assertEqual(self.classify(self.scratchpad(self.NUMBER, *parts)), self.label)
+        paths = ["/tmp/work", self.scratchpad(self.NUMBER, "scratchpad")]
+        self.assertEqual(self.classify("/tmp", workspace_paths=paths), self.label)
+
+    def test_missing_or_unreadable_folders_stay_unfenced(self):
+        path = self.scratchpad(self.NUMBER, "scratchpad")
+        self.assertIsNone(self.classify(path))
+        folder = self.add_transcript(self.private_slug, self.OWNER)
+        self.assertEqual(self.classify(path), self.label)
+        for locked in (folder, self.projects):
+            with self.subTest(locked=os.path.basename(locked)):
+                os.chmod(locked, 0)
+                try:
+                    self.assertIsNone(self.classify(path))
+                finally:
+                    os.chmod(locked, 0o700)
+
+    def test_other_paths_list_no_folder(self):
+        old_layout = f"/private/tmp/claude-1/{self.private_slug}/{self.OWNER}/scratchpad"
+        with mock.patch.object(os, "listdir", side_effect=AssertionError("listed a folder")):
+            self.assertEqual(self.classify(old_layout), self.label)
+            for path in ("/tmp/work", "/private/tmp/claude-1/s", "/private/tmp/claude-1/s/12/scratchpad"):
+                self.assertIsNone(self.classify(path))
 
 
 class ClientTests(unittest.TestCase):

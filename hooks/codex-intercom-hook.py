@@ -6,10 +6,12 @@ or `--event <Name>` override:
   - SessionStart: register Codex session (`daemon-wake`) and inject session banner.
   - UserPromptSubmit: reset loop-breaker on human prompts, mark `busy`
     (registering transparently on resumed threads), and drain queued messages.
-  - PostToolUse: fast-path atomic claim of `now`/`next` peer messages.
+    A pointer wake whose mail was already read is blocked, so it costs no turn.
+  - PostToolUse: mark `busy`, then atomically claim `now`/`next` peer messages.
   - Stop: unless `stop_hook_active`, drain `now`/`next`/`later` via a flat
     `{"decision": "block", "reason": ..., "systemMessage": ...}` response while
     staying `busy`; only mark `idle` when actually returning `{}`.
+In a subagent every event returns `{}`; only the root's privacy fence is latched.
 
 Deliveries use `systemMessage` for the human preview and a separate untrusted
 frame for model context. Errors fail open with `{}` and exit 0.
@@ -114,7 +116,8 @@ def _handle_session_start(payload: Dict[str, Any], sid: str, cwd: str) -> Dict[s
         "session_id": sid,
         "harness": "codex",
         "delivery_tier": "daemon-wake",
-        "status": "idle",
+        # Codex compacts only inside a running turn.
+        "status": "busy" if payload.get("source") == "compact" else "idle",
         "session_pid": codex_pid,
         "cwd": cwd,
     }
@@ -217,13 +220,13 @@ def _handle_user_prompt_submit(
         auto_start=allow_auto,
     )
     need_register = False
+    codex_pid = proto.find_ancestor_pid(["codex", "codex-cli"])
     try:
         pres = client.presence(sid, status="busy")
         sess = pres.get("session") if isinstance(pres, dict) else None
-        sess_pid = sess.get("pid") if isinstance(sess, dict) else None
         if (
-            not isinstance(sess_pid, int)
-            or not proto.is_pid_alive(sess_pid)
+            not isinstance(sess, dict)
+            or sess.get("pid") != codex_pid
             or (payload.get("cwd") and proto.normalize_path(cwd) != sess.get("cwd"))
         ):
             need_register = True
@@ -234,7 +237,6 @@ def _handle_user_prompt_submit(
             raise
 
     if need_register:
-        codex_pid = proto.find_ancestor_pid(["codex", "codex-cli"])
         reg_kwargs: Dict[str, Any] = {
             "session_id": sid,
             "harness": "codex",
@@ -264,6 +266,10 @@ def _handle_user_prompt_submit(
                 "additionalContext": formatted,
             }
         }
+    if proto.is_pointer_wake(prompt):
+        # Codex runs no Stop hook after a blocked prompt.
+        client.presence(sid, status="idle")
+        return {"decision": "block", "reason": "[intercom] That message was already delivered."}
     return {}
 
 
@@ -279,7 +285,7 @@ def _turn_client(payload: Dict[str, Any], sid: str) -> Any:
         auto_start=False,
     )
     cwd = payload.get("cwd")
-    if isinstance(cwd, str) and cwd.strip() and proto.classify_privacy_fence(cwd.strip()):
+    if isinstance(cwd, str) and cwd.strip() and proto.may_be_fenced(cwd.strip()):
         client.presence(sid, cwd=cwd.strip())
     return client
 
@@ -290,6 +296,7 @@ def _handle_post_tool_use(
     client = _turn_client(payload, sid)
     if client is None:
         return {}
+    client.presence(sid, status="busy")
     formatted, notice = _claim(client, sid, "codex-post-tool", on_failure, priorities=("now", "next"))
     if formatted:
         return {
@@ -318,6 +325,19 @@ def _handle_stop(
     return {}
 
 
+def _is_review_subagent(payload: Dict[str, Any], sid: str) -> bool:
+    """/review runs a subagent whose hooks carry no agent_id. Its rollout is not named after the session."""
+    path = payload.get("transcript_path")
+    if not isinstance(path, str) or not path or sid in os.path.basename(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            source = json.loads(fh.readline())["payload"]["source"]
+        return isinstance(source, dict) and "subagent" in source
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def handle_event(
     payload: Dict[str, Any], event_override: Optional[str] = None,
     on_failure: Optional[ExitStack] = None,
@@ -327,6 +347,10 @@ def handle_event(
         return {}
     sid = _extract_session_id(payload)
     if not sid:
+        return {}
+    if payload.get("agent_id") or _is_review_subagent(payload, sid):
+        # A subagent's hook carries the root's session_id.
+        _turn_client(payload, sid)
         return {}
     cwd = _extract_cwd(payload)
     if event in ("PostToolUse", "Stop"):

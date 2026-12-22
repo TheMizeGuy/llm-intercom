@@ -317,6 +317,13 @@ class StaticPluginTests(unittest.TestCase):
             os.environ["ANTIGRAVITY_ROOT_CONVERSATION_ID"] = "conv-root"
             self.assertTrue(common.is_root_conversation("conv-root"))
             self.assertFalse(common.is_root_conversation("conv-sub"))
+            # The hook payload wins over an inherited variable; the parent decides only without a root.
+            self.assertTrue(common.is_root_conversation(
+                "conv-main", {"rootConversationId": "conv-main", "parentConversationId": "conv-forked-from"}))
+            os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
+            self.assertFalse(common.is_root_conversation("conv-sub", {"rootConversationId": "conv-main"}))
+            self.assertFalse(common.is_root_conversation("conv-sub", {"parentConversationId": "conv-main"}))
+            self.assertTrue(common.is_root_conversation("conv-main", {"rootConversationId": "", "parentConversationId": None}))
         finally:
             if old is None:
                 os.environ.pop("ANTIGRAVITY_ROOT_CONVERSATION_ID", None)
@@ -363,6 +370,7 @@ class LiveBrokerHookTests(unittest.TestCase):
         self.spawned_relays: List[Tuple[str, str]] = []
 
         self.private_root = os.path.join(self.tmpdir.name, "PrivateAlpha")
+        self.second_root = os.path.join(self.tmpdir.name, "PrivateBeta")
         os.makedirs(self.private_root)
         test_environment = mock.patch.dict(os.environ, {
             "HOME": self.tmpdir.name,
@@ -370,7 +378,7 @@ class LiveBrokerHookTests(unittest.TestCase):
             "LLM_INTERCOM_SOCKET": self.sock_path,
             "LLM_INTERCOM_DB": self.db_path,
             "LLM_INTERCOM_CODEX_BIN": "none",
-            "LLM_INTERCOM_FENCES": json.dumps([self.private_root]),
+            "LLM_INTERCOM_FENCES": json.dumps([self.private_root, self.second_root]),
         })
         test_environment.start()
         self.addCleanup(test_environment.stop)
@@ -538,13 +546,13 @@ class LiveBrokerHookTests(unittest.TestCase):
             {
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:19999",
                 "ANTIGRAVITY_CSRF_TOKEN": secret_csrf,
-                "ANTIGRAVITY_ROOT_CONVERSATION_ID": conv_id,
             }
         )
+        sub_ids = {"conversationId": sub_conv, "rootConversationId": conv_id, "parentConversationId": conv_id}
         rc2, out2, err2, elapsed2 = _run_hook(
             HOOK_SCRIPTS["SessionStart"],
             {
-                "conversationId": sub_conv,
+                **sub_ids,
                 "cwd": self.work_cwd,
                 "workspacePaths": [self.work_cwd],
                 "modelName": "test-model",
@@ -562,7 +570,7 @@ class LiveBrokerHookTests(unittest.TestCase):
         rc2_pre, out2_pre, err2_pre, _ = _run_hook(
             HOOK_SCRIPTS["PreInvocation"],
             {
-                "conversationId": sub_conv,
+                **sub_ids,
                 "invocationNum": 0,
                 "lastUserInput": "subagent work",
                 "cwd": self.work_cwd,
@@ -577,7 +585,7 @@ class LiveBrokerHookTests(unittest.TestCase):
         rc2_stop, out2_stop, err2_stop, _ = _run_hook(
             HOOK_SCRIPTS["Stop"],
             {
-                "conversationId": sub_conv,
+                **sub_ids,
                 "terminationReason": "NO_TOOL_CALL",
                 "continuationActive": False,
                 "artifactDirectoryPath": sub_art,
@@ -587,6 +595,107 @@ class LiveBrokerHookTests(unittest.TestCase):
         self.assertEqual(rc2_stop, 0, f"stderr={err2_stop}")
         self.assertEqual(json.loads(out2_stop), {})
         self.assertIsNone(_read_session_row(self.db_path, sub_conv))
+
+    def _run_under_agy(self, argv: List[str], calls: List[Tuple[str, Dict[str, Any]]], home: str) -> List[Any]:
+        """Run hooks in order as children of one process with this argv, and return what each printed."""
+        driver = os.path.join(self.tmpdir.name, "agy_driver.py")
+        with open(driver, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import json, subprocess, sys\n"
+                "for script, payload in json.load(sys.stdin):\n"
+                "    r = subprocess.run([sys.executable, '-B', script], input=json.dumps(payload),\n"
+                "                       capture_output=True, text=True, timeout=8)\n"
+                "    print(r.stdout.strip() or '{}', flush=True)\n"
+            )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+        env.update({k: v for k, v in self._base_env().items() if v is not None})
+        env.update({"HOME": home, "LLM_INTERCOM_HOME": INTERCOM_DIR})
+        proc = subprocess.run(
+            [sys.executable, "-B", driver, *argv], input=json.dumps([[HOOK_SCRIPTS[e], p] for e, p in calls]),
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()]
+
+    def test_one_shot_run_is_registered_hidden_and_keeps_its_answer(self) -> None:
+        home = os.path.join(self.tmpdir.name, "home")
+        os.makedirs(os.path.join(home, ".gemini", "antigravity-cli", "daemon"))
+        self.cli.register(session_id="peer", harness="claude", cwd=self.work_cwd)
+
+        def listed() -> List[str]:
+            return [p["session_id"] for p in self.cli.list_peers(session_id="peer")["peers"]]
+
+        def base(conv_id: str) -> Dict[str, Any]:
+            return {"conversationId": conv_id, "rootConversationId": conv_id, "cwd": self.work_cwd,
+                    "artifactDirectoryPath": os.path.join(self.tmpdir.name, "art-" + conv_id)}
+
+        stop = {"terminationReason": "NO_TOOL_CALL", "continuationActive": False}
+        first_calls = {"SessionStart": {}, "PreInvocation": {"invocationNum": 0, "lastUserInput": "review"}}
+        for flag, (event, extra) in zip(("--print=review", "-p"), first_calls.items()):
+            with self.subTest(flag=flag, event=event):
+                conv_id = "one-shot-" + event
+                self._run_under_agy([flag, "review"], [(event, {**base(conv_id), **extra})], home)
+                self.assertIsNotNone(_read_session_row(self.db_path, conv_id), "the owner gate needs the row")
+                self.assertNotIn(conv_id, listed())
+                self.cli.send("peer", conv_id, "PEERNOTE")
+                self.assertEqual(
+                    self._run_under_agy([flag, "review"], [("Stop", {**base(conv_id), **stop})], home), [{}])
+                self.assertEqual(self.cli.peek_inbox(conv_id)["unread_count"], 1)
+
+        self._run_under_agy(["--prompt-interactive", "hi"], [("SessionStart", base("interactive"))], home)
+        self.assertIn("interactive", listed())
+        self.cli.send("peer", "interactive", "PEERNOTE")
+        out = self._run_under_agy([], [("Stop", {**base("interactive"), **stop})], home)
+        self.assertIn("PEERNOTE", out[0]["reason"])
+
+        # The same conversation resumed interactively is listed again.
+        self._run_under_agy(["-p", "x"], [("SessionStart", base("resumed"))], home)
+        self.assertNotIn("resumed", listed())
+        self._run_under_agy([], [("SessionStart", base("resumed"))], home)
+        self.assertIn("resumed", listed())
+
+    def test_subagent_in_a_private_folder_makes_its_main_session_private(self) -> None:
+        self.cli.register(session_id="main", harness="agy", cwd=self.work_cwd, status="busy")
+        base = {"conversationId": "sub", "rootConversationId": "main", "workspacePaths": [self.private_root]}
+        out = self._run_under_agy([], [("PreInvocation", {**base, "invocationNum": 0, "lastUserInput": "x"})], proto.HOME)
+        self.assertEqual(out, [{}])
+        self.assertIsNone(_read_session_row(self.db_path, "sub"))
+        self.assertEqual(_read_session_row(self.db_path, "main")["privacy_fence"], self.fence)
+        self.cli.register(session_id="both", harness="agy", cwd=self.work_cwd, status="busy")
+        base.update(rootConversationId="both", workspacePaths=[self.private_root, self.second_root])
+        self._run_under_agy([], [("PreInvocation", {**base, "invocationNum": 0, "lastUserInput": "x"})], proto.HOME)
+        both = proto.classify_privacy_fence(self.private_root, [self.second_root])
+        self.assertEqual(_read_session_row(self.db_path, "both")["privacy_fence"], both)
+
+    def test_long_turn_stays_listed_and_a_reopened_conversation_moves_to_its_new_process(self) -> None:
+        payload = {"conversationId": "main", "rootConversationId": "main", "cwd": self.work_cwd}
+        first = {**payload, "invocationNum": 0, "lastUserInput": "x"}
+        self.cli.register(session_id="main", harness="agy", cwd=self.work_cwd, status="idle")
+        before = _read_session_row(self.db_path, "main")["pid"]
+        self._run_under_agy([], [("PreInvocation", first)], self.tmpdir.name)
+        self.assertNotEqual(_read_session_row(self.db_path, "main")["pid"], before)
+        self.cli.presence("main", status="idle")
+        self._run_under_agy([], [("PreInvocation", {**payload, "invocationNum": 7})], self.tmpdir.name)
+        self.assertEqual(_read_session_row(self.db_path, "main")["status"], "busy")
+
+    def test_is_headless_needs_both_signals(self) -> None:
+        home = os.path.join(self.tmpdir.name, "home")
+        daemon = os.path.join(home, ".gemini", "antigravity-cli", "daemon")
+        os.makedirs(daemon)
+        proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "--print=x"],
+                                stdin=subprocess.PIPE)
+        try:
+            with mock.patch.object(proto, "HOME", home):
+                self.assertTrue(common.is_headless(proc.pid))
+                self.assertFalse(common.is_headless(os.getpid()))
+                with open(os.path.join(daemon, "cli_1.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"pid": proc.pid + 1}, fh)
+                self.assertTrue(common.is_headless(proc.pid))
+                with open(os.path.join(daemon, "cli_2.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"pid": proc.pid}, fh)
+                self.assertFalse(common.is_headless(proc.pid))
+        finally:
+            proc.communicate(timeout=5)
 
     def test_fenced_session_start_includes_token_in_banner_only_never_on_disk(self) -> None:
         conv_id = "agy-fenced-conv-001"

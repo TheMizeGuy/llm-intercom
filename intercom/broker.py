@@ -9,15 +9,19 @@ import asyncio
 from dataclasses import dataclass, field
 import errno
 import fcntl
+import hashlib  # noqa: F401  protocol.py imports these where it uses them. A broker that runs for
+import html  # noqa: F401     weeks loads them now, before an upgrade can replace the interpreter's files.
 import json
 import os
 import shutil
 import signal
 import sqlite3
 import stat
+import struct  # noqa: F401
+import subprocess  # noqa: F401
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 if __package__:
     from . import client as intercom_client, protocol as proto, store as intercom_store
@@ -101,6 +105,7 @@ class PendingAsk:
     expires_at_ms: int
     waiters: Dict[str, asyncio.Future] = field(default_factory=dict)
     delivered: Optional[asyncio.Future] = None
+    sole_waiter: bool = True
 
     def add_waiter(self, loop: asyncio.AbstractEventLoop) -> Tuple[str, asyncio.Future]:
         waiter_id = proto.new_id("aw_")
@@ -141,6 +146,9 @@ class MonitoredStreamReaderProtocol(asyncio.StreamReaderProtocol):
     def connection_lost(self, exc: Optional[BaseException]) -> None:
         if not self.disconnected.done():
             self.disconnected.set_result(True)
+        if exc is None and self._paused:
+            # abort() reports no error, and drain() would then count unsent mail as delivered.
+            exc = ConnectionResetError("closed with unsent data")
         super().connection_lost(exc)
 
 
@@ -171,20 +179,35 @@ def _parse_codex_bin_env() -> Optional[str]:
     return shutil.which(os.path.expanduser(raw))
 
 
-def _collect_ancestor_depths(leaf_pid: int, max_depth: int = 10) -> Dict[int, int]:
-    """Return {pid: depth} walking leaf_pid's parent chain up to max_depth."""
+def _walk_ancestors(leaf_pid: int, until: int = 0, max_depth: int = 40) -> Tuple[Dict[int, int], bool]:
+    """Return ({pid: depth}, finished). Not finished means ps failed or the walk was cut short, so a missing
+    PID proves nothing. A walk finishes at launchd or init, or as soon as it meets `until`."""
     depths: Dict[int, int] = {}
     if not isinstance(leaf_pid, int) or leaf_pid <= 1:
-        return depths
+        return depths, False
     cur = leaf_pid
     depths[cur] = 0
     for depth in range(1, max_depth + 1):
         parent = proto.get_process_parent_pid(cur)
-        if not parent or parent <= 1 or parent == cur or parent in depths:
+        if parent in (0, 1):
+            return depths, True
+        if not parent or parent in depths:
             break
         depths[parent] = depth
+        if parent == until:
+            return depths, True
         cur = parent
-    return depths
+    return depths, False
+
+
+def _terminal_family(pid: int) -> Set[int]:
+    """Everything on this process's terminal, and the ancestors of what opened it. Empty when not sure."""
+    on_terminal = proto.terminal_pids(pid)
+    try:
+        opener, complete = _walk_ancestors(os.getsid(pid))
+    except OSError:
+        return set()
+    return on_terminal | opener.keys() if on_terminal and complete else set()
 
 
 def _compact_claimed_message(m: Dict[str, Any]) -> Dict[str, Any]:
@@ -240,6 +263,7 @@ class IntercomBroker:
         self._shutdown_event = asyncio.Event()
         self._asking: Set[asyncio.Task] = set()
         self._codex_pending: Set[str] = set()
+        self._mcp_owner_checked: Dict[Tuple[int, int], float] = {}
 
     def _release_lock(self) -> None:
         fd = self._lock_fd
@@ -523,6 +547,9 @@ class IntercomBroker:
 
             # Prune stale Codex wake cooldown timestamps
             now_mono = time.monotonic()
+            for key, until in list(self._mcp_owner_checked.items()):
+                if until <= now_mono:
+                    self._mcp_owner_checked.pop(key, None)
             for sid, ts_mono in list(self._codex_last_wake_mono.items()):
                 if sid not in self._codex_waking_sessions and (now_mono - ts_mono) > 60.0:
                     self._codex_last_wake_mono.pop(sid, None)
@@ -565,7 +592,10 @@ class IntercomBroker:
         try:
             peer_uid, peer_pid = proto.get_peer_cred(sock)
         except Exception as exc:
-            _log("WARN", f"Rejecting connection: cannot read peer credentials ({exc})")
+            if getattr(exc, "errno", None) == errno.ENOTCONN:
+                _log("INFO", "Client left before its connection was accepted; its request was not run")
+            else:
+                _log("WARN", f"Rejecting connection: cannot read peer credentials ({exc})")
             return None
         if peer_uid != self.owner_uid:
             _log(
@@ -627,7 +657,7 @@ class IntercomBroker:
         sess_pid = int(sess["pid"])
         if peer_pid == sess_pid:
             return
-        if await asyncio.to_thread(proto.is_ancestor_pid, sess_pid, peer_pid):
+        if await self._descends_from(sess_pid, peer_pid):
             current = self.store.get_session(session_id)
             if current and current["pid"] == sess_pid and current["endpoint_epoch"] == sess["endpoint_epoch"]:
                 return
@@ -635,6 +665,22 @@ class IntercomBroker:
             "E_PRIVACY_FENCE",
             "Privacy-fenced session requires ownership proof (session_token or owning process).",
         )
+
+    async def _descends_from(self, ancestor: int, pid: int) -> bool:
+        """False only when the whole walk was seen: a failed ps is no proof that the caller is a stranger."""
+        depths, complete = await asyncio.to_thread(_walk_ancestors, pid, ancestor)
+        if ancestor not in depths and not complete:
+            raise self._caller_unverified()
+        return ancestor in depths
+
+    def _agent_pids(self, pids: Iterable[int], live: bool = False) -> Set[int]:
+        assert self.store is not None
+        pids = tuple(pids)
+        return {
+            int(r["pid"]) for r in self.store.conn.execute(
+                f"SELECT pid, harness, status FROM sessions WHERE pid IN ({','.join('?' for _ in pids)})", pids,
+            ) if r["harness"] in AGENT_HARNESSES and not (live and r["status"] == "disconnected")
+        }
 
     async def _require_owner_only(
         self,
@@ -651,15 +697,15 @@ class IntercomBroker:
                 "This operation is owner-only and cannot be invoked via MCP.",
             )
 
-        anc_depths = await asyncio.to_thread(_collect_ancestor_depths, peer_pid)
-        agent_pids = {
-            int(r["pid"]) for r in self.store.conn.execute(
-                f"SELECT pid,harness FROM sessions WHERE pid IN ({','.join('?' for _ in anc_depths)})",
-                tuple(anc_depths),
-            ) if r["harness"] in AGENT_HARNESSES
-        }
-        if not (agent_pids & anc_depths.keys()):
-            return
+        anc_depths, complete = await asyncio.to_thread(_walk_ancestors, peer_pid)
+        # Finding no agent proves nothing by itself: ps can fail, and a detached command has lost its
+        # parents, though not the terminal its agent gave it. A guard against an agent's own command,
+        # not against a hostile local process.
+        unverified = not self._agent_pids(anc_depths)
+        if unverified and complete and len(anc_depths) > 1:
+            family = await asyncio.to_thread(_terminal_family, peer_pid)
+            if family and not self._agent_pids(family, live=True):
+                return
 
         if req.get("owner_origin") == "composer":
             target_sess = self.store.get_session(session_id)
@@ -675,6 +721,8 @@ class IntercomBroker:
 
         raise IntercomError(
             "E_OWNER_ONLY",
+            "This operation is owner-only and no human terminal could be verified; retry it from a terminal window that no agent is using."
+            if unverified else
             "This operation is owner-only; run from a direct terminal or Claude composer slash command.",
         )
 
@@ -693,10 +741,8 @@ class IntercomBroker:
         ):
             if requested_pid == peer_pid:
                 return peer_pid
-            is_anc = await asyncio.to_thread(
-                proto.is_ancestor_pid, requested_pid, peer_pid
-            )
-            if is_anc:
+            depths, complete = await asyncio.to_thread(_walk_ancestors, peer_pid, requested_pid)
+            if requested_pid in depths:
                 return requested_pid
             # Reparented relay support (e.g. detached agy_wake_relay.py):
             # accept requested_pid when this session was already registered under
@@ -722,6 +768,11 @@ class IntercomBroker:
                     proto.is_pid_owned_by_uid, requested_pid, peer_uid
                 ):
                     return requested_pid
+            if not proto.is_pid_alive(peer_pid):
+                # A hook that timed out must not leave its own dead PID as the session's.
+                raise IntercomError("E_CALLER_GONE", "Caller exited before its session could be verified")
+            if not complete:
+                raise self._caller_unverified()
         return peer_pid
 
     def _write_native_bytes(
@@ -758,7 +809,8 @@ class IntercomBroker:
         sess: Dict[str, Any],
         exclude_session_id: Optional[str] = None,
     ) -> None:
-        pub_sess = self._public_session(sess)
+        pub_sess = dict(self._public_session(sess))
+        pub_sess["meta"] = {k: v for k, v in pub_sess["meta"].items() if k != "title"}  # goes to every harness
         src_scope = pub_sess.get("scope_id")
         src_fence = pub_sess.get("privacy_fence")
         sid = pub_sess["session_id"]
@@ -924,11 +976,14 @@ class IntercomBroker:
             (proto.now_ms(), mid),
         )
         pa.delivered = asyncio.get_running_loop().create_future()
+        # With a second waiter, one may drop an answer the other has already shown.
+        pa.sole_waiter = len(pa.waiters) == 1
         for fut in pa.waiters.values():
             if not fut.done():
                 fut.set_result(reply_msg)
         try:
-            if await asyncio.wait_for(pa.delivered, timeout=5.5) and self.store:
+            # Shorter than the replier's 5 s client timeout, longer than the 3 s write below.
+            if await asyncio.wait_for(pa.delivered, timeout=3.5) and self.store:
                 self.store.record_receipt(
                     reply_msg["to_session"], mid, "acknowledged", detail="ask-rpc-resolved"
                 )
@@ -953,15 +1008,46 @@ class IntercomBroker:
             self.pending_asks.pop(ask_id, None)
             if self.store is not None:
                 try:
-                    if timed_out:
+                    asker = self.store.get_session(pa.from_session)
+                    # A command line that gave up has no inbox a late answer could reach.
+                    if timed_out and asker and asker["harness"] != "cli":
                         self.store.conn.execute(
                             "UPDATE ask_edges SET status='expired' WHERE message_id=? AND status='open'",
                             (ask_id,),
                         )
+                        return
+                    msg = self.store.get_message(ask_id)
+                    if msg and msg["state"] in ("queued", "held", "socket_delivered"):
+                        # Interrupted before the peer read it: withdraw it, so asking again is not a second copy.
+                        self.store.cancel_message(pa.from_session, ask_id)
+                        self._emit_message_control(pa.to_session, msg, "cancel", detail="question withdrawn")
                     else:
                         self.store.cancel_ask(pa.from_session, ask_id)
                 except Exception:
                     pass
+
+    def _ask_progress(self, ask_id: str) -> str:
+        """What became of a question whose sender stopped waiting."""
+        msg = self.store.get_message(ask_id) if self.store else None
+        target = self.store.get_session(msg["to_session"]) if self.store and msg else None
+        if not msg or not target:
+            return ""
+        sender = self.store.get_session(msg["from_session"]) if self.store else None
+        from_cli = not sender or sender["harness"] == "cli"
+        if msg["state"] == "held":
+            text = " It is held for the owner's approval; the peer has not seen it."
+            if from_cli:
+                text = " It was still waiting for the owner's approval, so it was withdrawn."
+        elif msg["state"] in ("queued", "socket_delivered"):
+            text = f" The peer has NOT read it yet (last reported {target['status']})."
+            text += " It was withdrawn." if from_cli else " It stays queued, so do not resend it."
+        elif msg["injected_at_ms"]:
+            text = f" The peer read it {proto.format_age(proto.now_ms() - msg['injected_at_ms'])} ago and has not answered."
+        else:
+            return ""
+        if not from_cli:
+            text += " An answer that comes later arrives as an ordinary message."
+        return text
 
     def _fail_pending_ask(self, ask_id: str, code: str, reason: str) -> None:
         pa = self.pending_asks.pop(ask_id, None)
@@ -974,20 +1060,22 @@ class IntercomBroker:
                         "UPDATE ask_edges SET status='expired' WHERE message_id=? AND status='open'",
                         (ask_id,),
                     )
-                else:
+                elif code != "E_BROKER_SHUTDOWN":
+                    # The question outlives a restart: repeating the ask with its ID resumes the wait.
                     self.store.cancel_ask(pa.from_session, ask_id)
             except Exception:
                 pass
         for fut in list(pa.waiters.values()):
             if not fut.done():
                 fut.set_exception(
-                    IntercomError(code, reason, extra={"ask_message_id": ask_id})
+                    IntercomError(code, reason, retryable=code == "E_BROKER_SHUTDOWN",
+                                  extra={"ask_message_id": ask_id})
                 )
 
     def _fail_pending_asks_for_target(self, target_id: str, reason: str) -> None:
         if self.store and not self._shutting_down:
             self.store.conn.execute(
-                "UPDATE ask_edges SET status='cancelled' WHERE to_session=? AND status='open'",
+                "UPDATE ask_edges SET status='expired' WHERE to_session=? AND status='open'",
                 (target_id,),
             )
         for ask_id, pa in list(self.pending_asks.items()):
@@ -1141,7 +1229,7 @@ class IntercomBroker:
         """Send a compact pointer wake to idle Codex; Codex's hook claims full bodies over UDS."""
         assert self.codex_bin is not None
         target_id = target["session_id"]
-        target_cwd = target["cwd"]
+        ref = proto.session_ref(target_id)
         wake_signal = proto.format_pointer_wake_signal(count=count, priority=priority)
         clean_env = proto.build_clean_subprocess_env()
         proc: Optional[asyncio.subprocess.Process] = None
@@ -1154,15 +1242,13 @@ class IntercomBroker:
                 "--message",
                 wake_signal,
                 "--resume",
-                "-C",
-                target_cwd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
                 env=clean_env,
             )
             try:
-                await asyncio.wait_for(proc.wait(), timeout=CODEX_WAKE_TIMEOUT_S)
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=CODEX_WAKE_TIMEOUT_S)
             except asyncio.TimeoutError:
                 if proc.returncode is None:
                     try:
@@ -1172,20 +1258,22 @@ class IntercomBroker:
                         pass
                 _log(
                     "WARN",
-                    f"Codex pointer wake timed out after {CODEX_WAKE_TIMEOUT_S}s for thread={target_id}",
+                    f"Codex pointer wake timed out after {CODEX_WAKE_TIMEOUT_S}s for ref={ref}",
                 )
                 return False
 
             if proc.returncode == 0:
+                # Exit 0 with a complaint means queued but not resumed. It is durable, so never retry it.
                 _log(
-                    "INFO",
-                    f"Codex pointer wake succeeded for thread={target_id} (count={count}, priority={priority})",
+                    "WARN" if err.strip() else "INFO",
+                    f"Codex pointer wake {'queued, thread not resumed' if err.strip() else 'succeeded'} "
+                    f"for ref={ref} (count={count}, priority={priority})",
                 )
                 return True
             else:
                 _log(
                     "WARN",
-                    f"Codex pointer wake failed (rc={proc.returncode}) for thread={target_id}",
+                    f"Codex pointer wake failed (rc={proc.returncode}) for ref={ref}",
                 )
         except asyncio.CancelledError:
             if proc is not None and proc.returncode is None:
@@ -1198,7 +1286,7 @@ class IntercomBroker:
         except Exception as exc:
             _log(
                 "WARN",
-                f"Codex pointer wake error for thread={target_id}: {exc}",
+                f"Codex pointer wake error for ref={ref}: {exc}",
             )
         return False
 
@@ -1222,10 +1310,14 @@ class IntercomBroker:
             peer_uid, peer_pid = cred
             conn_bucket = TokenBucket(proto.RATE_LIMIT_BURST, proto.RATE_LIMIT_PER_SEC)
             pid_bucket = self._get_pid_bucket(peer_pid)
+            op: Any = None
 
             while not self._shutting_down:
                 try:
                     line = await reader.readline()
+                except OSError:
+                    _log("INFO", f"Client left before reading the response to op={op if isinstance(op, str) else None}")
+                    return
                 except ValueError:
                     self._write_native(
                         writer,
@@ -1389,7 +1481,6 @@ class IntercomBroker:
                             "UPDATE sessions SET connected=0, delivery_tier='hook' WHERE session_id=?",
                             (sub.session_id,),
                         )
-                        self._broadcast_session_event("presence_update", self.store.get_session(sub.session_id))
                         return
                     sess = self.store.mark_disconnected(
                         sub.session_id,
@@ -1418,20 +1509,34 @@ class IntercomBroker:
         disconnected_fut: asyncio.Future,
         active_sub_sid: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        if req.get("via_mcp") and self.store is not None:
+        if (req.get("via_mcp") or req.get("via_cli")) and self.store is not None:
             sid = req.get("from_session" if op in ("ask", "send", "reply", "cancel") else "session_id")
             if isinstance(sid, str) and sid.strip():
                 sid = sid.strip()
                 session = self.store.get_session(sid)
-                if not session and op in ("send", "ask", "reply"):
+                shell_cwd = req.get("shell_cwd")
+                if session and op in ("send", "ask", "reply") and isinstance(shell_cwd, str):
+                    fence = proto.classify_privacy_fence(shell_cwd)
+                    if fence and proto.merge_privacy_fences(session["privacy_fence"], fence) != session["privacy_fence"]:
+                        raise IntercomError(
+                            "E_PRIVACY_FENCE", "This shell is in a privacy-fenced folder and the sending session is not.")
+                if session and req.get("via_mcp"):
+                    if op in ("approve_held", "reject_held") or (
+                            op in ("presence", "heartbeat") and req.get("inbound_policy") is not None):
+                        await self._require_owner_only(req, sid, peer_pid)
+                    if not self.store.verify_session_token(sid, req.get("session_token")):
+                        await self._require_same_process_tree(session, peer_pid)
+                if not session and req.get("via_mcp") and op in ("send", "ask", "reply"):
                     raise IntercomError("E_SESSION_NOT_FOUND", "No return mailbox for this sender. "
                                         "Use the current session banner or run intercom from its shell.")
                 if session and session.get("privacy_fence") and not self.store.verify_session_token(
                     sid, req.get("session_token")
                 ):
                     resolved = await self._op_resolve_caller({}, peer_uid, peer_pid)
+                    if resolved.get("unverified"):
+                        raise self._caller_unverified()
                     if (resolved.get("session") or {}).get("session_id") != sid:
-                        raise IntercomError("E_PRIVACY_FENCE", "Fenced MCP access requires a session token")
+                        raise IntercomError("E_PRIVACY_FENCE", "Fenced access from here requires a session token")
         if op == "health":
             return self._op_health()
         if op == "resolve_caller":
@@ -1515,6 +1620,25 @@ class IntercomBroker:
             return await self._op_doctor()
         raise IntercomError("E_UNKNOWN_OP", f"Unknown RPC op: {op[:128]!r}")
 
+    async def _require_same_process_tree(self, session: Dict[str, Any], peer_pid: int) -> None:
+        """An MCP server may act only for a session of the harness process it runs under."""
+        key = (peer_pid, int(session["pid"]))
+        if self._mcp_owner_checked.get(key, 0.0) > time.monotonic() or not proto.is_pid_alive(key[1]):
+            return
+        if not await self._descends_from(key[1], peer_pid):
+            raise IntercomError(
+                "E_FORBIDDEN",
+                "That session belongs to another process. Pass from_session from your own [intercom] banner.",
+            )
+        self._mcp_owner_checked[key] = time.monotonic() + 60.0
+
+    @staticmethod
+    def _caller_unverified() -> IntercomError:
+        return IntercomError(
+            "E_CALLER_UNVERIFIED", "The caller's process could not be checked just now (this machine is busy). "
+            "Nothing was done. Try again in a few seconds.", retryable=True,
+        )
+
     def _op_health(self) -> Dict[str, Any]:
         return {
             "protocol": proto.PROTOCOL_NAME,
@@ -1542,7 +1666,7 @@ class IntercomBroker:
         else:
             harness_filter = None
 
-        anc_depths = await asyncio.to_thread(_collect_ancestor_depths, peer_pid)
+        anc_depths, complete = await asyncio.to_thread(_walk_ancestors, peer_pid)
         rows = self.store.conn.execute(
             f"""SELECT * FROM sessions WHERE status != 'disconnected' AND peer_uid = ?
                 AND pid IN ({','.join('?' for _ in anc_depths)})""",
@@ -1553,11 +1677,11 @@ class IntercomBroker:
             spid = int(r["pid"] or 0)
             if spid in anc_depths:
                 sess = intercom_store._row_to_session(r, include_token=True)
-                if not sess["meta"].get("ephemeral_mcp"):
+                if not sess["meta"].get("ephemeral_mcp") and sess["harness"] != "cli":
                     matches.append((anc_depths[spid], sess))
 
         if not matches:
-            return {"session": None}
+            return {"session": None} if complete else {"session": None, "unverified": True}
 
         # Restrict to the closest registered ancestor PID in the process tree so nested
         # sub-agents never inherit an outer parent's identity.
@@ -1566,7 +1690,8 @@ class IntercomBroker:
 
         # A shared host PID alone cannot identify which sibling owns a token.
         if len(nearest) != 1:
-            return {"session": None, "ambiguous": True}
+            kinds = {s["harness"] for s in nearest}
+            return {"session": None, "ambiguous": True, "harness": kinds.pop() if len(kinds) == 1 else None}
         matched = nearest[0]
         if harness_filter and matched["harness"] != harness_filter:
             return {"session": None}
@@ -1575,6 +1700,16 @@ class IntercomBroker:
         if matched.get("session_token"):
             out["session_token"] = matched["session_token"]
         return out
+
+    def _latch_fence(self, session_id: str, cwd: str, paths: Any) -> None:
+        """Make a session private before anything slow: the hook that reports its folder waits 0.4 s."""
+        assert self.store is not None
+        paths = paths if isinstance(paths, list) else []
+        if proto.classify_privacy_fence(cwd, paths):
+            sess, _ = self.store.update_presence(
+                session_id, cwd=cwd, repo_root=None, git_branch=None, fence_paths=paths)
+            self._check_ask_membership(sess)
+            self._sync_subscriber(sess, None)
 
     async def _op_register(
         self,
@@ -1590,6 +1725,9 @@ class IntercomBroker:
         raw_cwd = str(req.get("cwd") or "")
         ws_paths = req.get("workspace_paths")
         existing = self.store.get_session(session_id)
+        norm_cwd = proto.normalize_path(raw_cwd) or os.getcwd()
+        if existing and not existing["privacy_fence"]:
+            self._latch_fence(session_id, norm_cwd, ws_paths)
         eff_pid = await self._validate_session_pid(
             req.get("session_pid"),
             peer_uid,
@@ -1597,7 +1735,6 @@ class IntercomBroker:
             existing=existing,
             session_id=session_id,
         )
-        norm_cwd = proto.normalize_path(raw_cwd) or os.getcwd()
         repo_root, git_branch = await asyncio.to_thread(
             proto.resolve_git_info, norm_cwd
         )
@@ -1605,9 +1742,10 @@ class IntercomBroker:
         current = self.store.get_session(session_id)
         existing_policy = current["inbound_policy"] if current else "allow"
         if req_policy is not None and str(req_policy) != existing_policy:
-            await self._require_owner_only(
-                req, session_id, peer_pid, active_sub_sid=active_sub_sid
-            )
+            if current:  # a new session has no owner's choice to protect yet
+                await self._require_owner_only(
+                    req, session_id, peer_pid, active_sub_sid=active_sub_sid
+                )
             eff_policy = str(req_policy)
         else:
             eff_policy = None
@@ -1615,6 +1753,9 @@ class IntercomBroker:
             session_id, peer_uid, peer_pid, session_token=req.get("session_token"),
             active_sub_sid=active_sub_sid,
         )
+        meta = req.get("meta") if isinstance(req.get("meta"), dict) else {}
+        if current is None and (req.get("harness") not in AGENT_HARNESSES or meta.get("ephemeral_mcp")):
+            await self._check_inherited_fence(norm_cwd, ws_paths, peer_pid)
         scope_arg = (
             req["scope_id"] if "scope_id" in req else intercom_store._UNSET
         )
@@ -1656,6 +1797,27 @@ class IntercomBroker:
         if sess.get("session_token"):
             out["session_token"] = sess["session_token"]
         return out
+
+    async def _check_inherited_fence(self, cwd: str, workspace_paths: Any, peer_pid: int) -> None:
+        """A throwaway identity made inside an agent session may not sit on the other side of its fence."""
+        assert self.store is not None
+        depths, complete = await asyncio.to_thread(_walk_ancestors, peer_pid)
+        rows = [r for r in self.store.conn.execute(
+            f"SELECT pid, harness, privacy_fence FROM sessions WHERE pid IN ({','.join('?' for _ in depths)}) "
+            "AND json_extract(meta_json, '$.ephemeral_mcp') IS NULL", tuple(depths),
+        ) if r["harness"] in AGENT_HARNESSES]  # a disconnected row still names a live ancestor process
+        if not rows:
+            if not complete:
+                raise self._caller_unverified()
+            return
+        nearest = min(depths[r["pid"]] for r in rows)
+        fence = proto.classify_privacy_fence(cwd, workspace_paths if isinstance(workspace_paths, list) else None)
+        if any(not proto.can_communicate_fence(fence, r["privacy_fence"]) for r in rows if depths[r["pid"]] == nearest):
+            raise IntercomError(
+                "E_PRIVACY_FENCE",
+                "This command runs inside a session on the other side of a privacy fence. "
+                "Send as that session: pass its ID (and token) with --from.",
+            )
 
     def _check_ask_membership(self, sess: Dict[str, Any]) -> None:
         if self.store is None:
@@ -1763,6 +1925,7 @@ class IntercomBroker:
         git_branch: Any = intercom_store._UNSET
         if raw_cwd is not None:
             norm_cwd = proto.normalize_path(str(raw_cwd))
+            self._latch_fence(session_id, norm_cwd, req.get("fence_paths"))
             repo_root, git_branch = await asyncio.to_thread(
                 proto.resolve_git_info, norm_cwd
             )
@@ -1771,6 +1934,7 @@ class IntercomBroker:
                 session_id, peer_uid, peer_pid, session_token=req.get("session_token"),
                 active_sub_sid=active_sub_sid,
             )
+        before = self.store.get_session(session_id)
         sess, fired_watches = self.store.update_presence(
             session_id=session_id,
             status=req.get("status"),
@@ -1784,16 +1948,15 @@ class IntercomBroker:
             meta_patch=req.get("meta") if isinstance(req.get("meta"), dict) else None,
             repo_root=repo_root,
             git_branch=git_branch,
+            fence_paths=req["fence_paths"] if isinstance(req.get("fence_paths"), list) else (),
         )
         self._check_ask_membership(sess)
         self._sync_subscriber(sess, active_sub_sid)
 
         if sess["status"] == "disconnected":
             self._broadcast_session_event("session_left", sess, exclude_session_id=session_id)
-        else:
-            self._broadcast_session_event(
-                "presence_update", sess, exclude_session_id=session_id
-            )
+        elif before and before["status"] == "disconnected":
+            self._broadcast_session_event("session_joined", sess, exclude_session_id=session_id)
 
         if fired_watches:
             await self._fire_idle_watches(sess, fired_watches)
@@ -1867,6 +2030,7 @@ class IntercomBroker:
             harness=req.get("harness"),
             scope_id=req.get("scope_id"),
             caller_repo_root=caller_repo_root,
+            show_titles=self._may_see_titles(req, session_id),
         )
         resp: Dict[str, Any] = {"peers": peers}
         if req.get("formatted"):
@@ -1874,6 +2038,11 @@ class IntercomBroker:
                 peers, self_session_id=session_id
             )
         return resp
+
+    def _may_see_titles(self, req: Dict[str, Any], session_id: Optional[str]) -> bool:
+        """A title is written from a Claude conversation. Only Claude sessions and the owner's terminal get it."""
+        caller = self.store.get_session(session_id) if self.store and session_id else None
+        return caller["harness"] == "claude" if caller else not session_id and not req.get("via_mcp")
 
     async def _op_find_peer(
         self,
@@ -1904,8 +2073,41 @@ class IntercomBroker:
             caller_cwd=None,
             scope_id=req.get("scope_id"),
             allow_disconnected=bool(req.get("allow_disconnected", True)),
+            show_titles=self._may_see_titles(req, session_id),
         )
+        if not self._may_see_titles(req, session_id):
+            peer["meta"].pop("title", None)
         return {"peer": peer}
+
+    def _delivery_facts(self, msg: Dict[str, Any], enq: Dict[str, Any]) -> Dict[str, Any]:
+        """What the broker already knows about the peer, so the sender need not guess."""
+        assert self.store is not None
+        target = enq["target"]
+        out = {
+            "target_status": target["status"],
+            "target_tier": target["delivery_tier"],
+            "target_connected": target["connected"],
+            "target_last_seen_ms": target["last_seen_ms"],
+            "target_disconnected_at_ms": target["disconnected_at_ms"],
+        }
+        if target["meta"].get("ephemeral_mcp"):
+            out["target_ephemeral"] = True
+        if enq["superseded_matched"] is not None:
+            out["superseded"] = enq["superseded_matched"]
+        if not enq["replayed"]:
+            earlier = self.store.earlier_unread(msg)
+            if earlier:
+                out["earlier_unread"] = earlier
+            if not msg.get("reply_to"):
+                waiting = [a["message_id"] for a in self.store.get_open_asks_for(msg["from_session"])
+                           if a["from_session"] == target["session_id"] and a["message_id"] in self.pending_asks
+                           and (self.store.get_message(a["message_id"]) or {}).get("state") == "injected"]
+                if len(waiting) == 1:
+                    out["open_ask"] = waiting[0]
+        return out
+
+    def _is_known_message(self, message_id: Any) -> bool:
+        return isinstance(message_id, str) and self.store is not None and self.store.get_message(message_id) is not None
 
     def _resolve_send_target(
         self, req: Dict[str, Any], allow_disconnected: bool = True
@@ -1933,6 +2135,7 @@ class IntercomBroker:
             caller_cwd=None,
             scope_id=req.get("scope_id"),
             allow_disconnected=allow_disconnected,
+            show_titles=self._may_see_titles(req, req.get("from_session")),
         )
         if raw_to != "@find" and session_name:
             actual_name = (target.get("name") or "").strip()
@@ -1968,7 +2171,8 @@ class IntercomBroker:
         )
         text = req.get("message") if "message" in req else req.get("text")
         expects_reply = bool(req.get("expects_reply", False))
-        target = self._resolve_send_target(req, allow_disconnected=not expects_reply or bool(req.get("message_id")))
+        target = self._resolve_send_target(
+            req, allow_disconnected=not expects_reply or self._is_known_message(req.get("message_id")))
         enq = self.store.enqueue_message(
             from_session=from_session,
             to_session=target["session_id"],
@@ -2030,6 +2234,7 @@ class IntercomBroker:
             "state": msg["state"],
             "receipt_status": receipt_status,
             "replayed": replayed,
+            **self._delivery_facts(msg, enq),
         }
         if demoted:
             out["demoted"] = demoted
@@ -2042,7 +2247,7 @@ class IntercomBroker:
             writer.transport.set_write_buffer_limits(high=0)
             if not self._write_native(writer, {"id": req_id, "ok": True, **result}):
                 raise IntercomError("E_FRAME_TOO_LARGE", "Cannot send ask response")
-            await asyncio.wait_for(writer.drain(), timeout=5.0)
+            await asyncio.wait_for(writer.drain(), timeout=3.0)
             return True
         except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
             writer.transport.abort()
@@ -2081,7 +2286,15 @@ class IntercomBroker:
         except Exception:
             timeout_ms = proto.DEFAULT_ASK_TIMEOUT_MS
 
-        target = self._resolve_send_target(req, allow_disconnected=bool(req.get("message_id")))
+        replay = self._is_known_message(req.get("message_id"))
+        target = self._resolve_send_target(req, allow_disconnected=replay)
+        if (not replay and target["harness"] == "agy" and target["status"] == "idle"
+                and target["delivery_tier"] == "hook" and not target["connected"]):
+            raise IntercomError(
+                "E_TARGET_ASLEEP",
+                "Not sent: that Antigravity session is idle and cannot be woken, so nobody would answer in time. "
+                "Send a message instead; it reads that when its next turn starts.",
+            )
         enq = self.store.enqueue_message(
             from_session=from_session,
             to_session=target["session_id"],
@@ -2112,7 +2325,8 @@ class IntercomBroker:
             outcome = {"superseded": "E_SUPERSEDED", "refused": "E_TARGET_REFUSED",
                        "expired": "E_ASK_TIMEOUT", "cancelled": "E_ASK_CANCELLED"}.get(msg["state"])
             if outcome or msg.get("cancel_requested"):
-                raise IntercomError(outcome or "E_ASK_CANCELLED", "Ask is no longer open",
+                raise IntercomError(outcome or "E_ASK_CANCELLED",
+                                    "Ask is no longer open. To ask again, use a new message_id.",
                                     extra={"ask_message_id": ask_msg_id})
             existing_pa = self.pending_asks.get(ask_msg_id)
             if existing_pa is not None and existing_pa.has_active_waiters():
@@ -2180,7 +2394,7 @@ class IntercomBroker:
                 if edge["status"] != "open" or int(edge["expires_at_ms"]) <= now:
                     raise IntercomError(
                         "E_ASK_TIMEOUT",
-                        f"Ask {ask_msg_id} already expired without a reply",
+                        f"Ask {ask_msg_id} already expired. A late answer, if any, arrives as an ordinary message.",
                         extra={"ask_message_id": ask_msg_id},
                     )
                 wait_timeout_ms = min(timeout_ms, int(edge["expires_at_ms"]) - now)
@@ -2243,6 +2457,7 @@ class IntercomBroker:
                 }
                 if enq["replayed"]:
                     out["replayed"] = True
+                out["sole_waiter"] = pa.sole_waiter
                 if disconnected_fut in done:
                     return None
                 if not await self._write_answer(writer, req_id, out):
@@ -2255,10 +2470,11 @@ class IntercomBroker:
                 return None
 
             # Timeout
+            progress = self._ask_progress(ask_msg_id)
             self._detach_ask_waiter(ask_msg_id, pa, waiter_id, timed_out=True)
             raise IntercomError(
                 "E_ASK_TIMEOUT",
-                f"Timed out after {wait_timeout_ms}ms waiting for reply to {ask_msg_id}",
+                f"No answer to {ask_msg_id} within {wait_timeout_ms / 1000:g}s.{progress}",
                 retryable=pa.has_active_waiters() and pa.expires_at_ms > proto.now_ms(),
                 extra={"ask_message_id": ask_msg_id},
             )
@@ -2311,6 +2527,7 @@ class IntercomBroker:
                     caller_cwd=None,
                     scope_id=req.get("scope_id"),
                     allow_disconnected=True,
+                    show_titles=self._may_see_titles(req, from_session),
                 )
                 filtered = [
                     a for a in open_asks if a["from_session"] == resolved["session_id"]
@@ -2340,6 +2557,7 @@ class IntercomBroker:
                     caller_cwd=None,
                     scope_id=req.get("scope_id"),
                     allow_disconnected=True,
+                    show_titles=self._may_see_titles(req, from_session),
                 )
                 target_session_id = resolved["session_id"]
             else:
@@ -2394,6 +2612,7 @@ class IntercomBroker:
             "state": msg["state"],
             "receipt_status": receipt_status,
             "replayed": replayed,
+            **self._delivery_facts(msg, enq),
         }
         if demoted:
             out["demoted"] = demoted
@@ -2427,6 +2646,8 @@ class IntercomBroker:
         max_count = int(req.get("max_count", 10))
         format_mode = str(req.get("format_mode") or "busy")
         message_ids = req.get("message_ids")
+        # A harness can show less than a frame holds; mail past its budget waits for the next claim.
+        budget = min(int(req.get("max_total_bytes") or proto.MAX_CLAIM_RESPONSE_BYTES), proto.MAX_CLAIM_RESPONSE_BYTES)
 
         delivery_id = proto.new_id("delivery_")
         msgs = self.store.claim_inbox(
@@ -2435,9 +2656,10 @@ class IntercomBroker:
             claimer=claimer,
             max_count=max_count,
             message_ids=message_ids,
-            max_total_bytes=proto.MAX_CLAIM_RESPONSE_BYTES,
+            max_total_bytes=budget,
             pending_delivery=delivery_id,
             wake_only=bool(req.get("wake_only")),
+            include_quiet=bool(req.get("include_quiet")),
         )
         claimed_ids = [m["message_id"] for m in msgs]
 
@@ -2490,14 +2712,18 @@ class IntercomBroker:
             raise IntercomError("E_FRAME_TOO_LARGE", "Cannot encode inbox response") from exc
 
         if claimed_ids and self.store:
-            self.store.finish_delivery(delivery_id)
-            if claimer in ("codex-user-prompt", "codex-post-tool", "codex-stop"):
-                # Newer priority mail may have filled the claim triggered by an older pointer.
-                self.store.conn.execute(
-                    """UPDATE messages SET wake_dispatched_at_ms=NULL
-                       WHERE to_session=? AND state='queued' AND claimed_at_ms IS NULL
-                         AND wake_dispatched_at_ms IS NOT NULL""", (session_id,),
-                )
+            try:
+                self.store.finish_delivery(delivery_id)
+                if claimer in ("codex-user-prompt", "codex-post-tool", "codex-stop"):
+                    # Newer priority mail may have filled the claim triggered by an older pointer.
+                    self.store.conn.execute(
+                        """UPDATE messages SET wake_dispatched_at_ms=NULL
+                           WHERE to_session=? AND state='queued' AND claimed_at_ms IS NULL
+                             AND wake_dispatched_at_ms IS NOT NULL""", (session_id,),
+                    )
+            except sqlite3.Error as exc:
+                # The reader already has the mail; an error frame now would be a second response.
+                _log("WARN", f"Delivery marker not cleared, a restart may repeat this mail: {exc}")
         for m in msgs:
             self._notify_sender_status(
                 m, "injected", detail=claimer, receiver_session_id=session_id
@@ -2553,7 +2779,7 @@ class IntercomBroker:
             raise IntercomError("E_SESSION_NOT_FOUND", "No active session")
         if active_sub_sid != sid and not self.store.verify_session_token(sid, req.get("session_token")):
             pid = int(session["pid"])
-            if peer_pid != pid and not await asyncio.to_thread(proto.is_ancestor_pid, pid, peer_pid):
+            if not await self._descends_from(pid, peer_pid):
                 raise IntercomError("E_FORBIDDEN", "Run this command inside the receiving session")
             current = self.store.get_session(sid)
             if not current or current["endpoint_epoch"] != session["endpoint_epoch"]:
@@ -2948,9 +3174,10 @@ class IntercomBroker:
         existing_policy = current["inbound_policy"] if current else "allow"
         req_policy = req.get("inbound_policy")
         if req_policy is not None and str(req_policy) != existing_policy:
-            await self._require_owner_only(
-                req, session_id, peer_pid, active_sub_sid=active_sub_sid
-            )
+            if current:
+                await self._require_owner_only(
+                    req, session_id, peer_pid, active_sub_sid=active_sub_sid
+                )
             inbound_policy = str(req_policy)
         else:
             inbound_policy = None

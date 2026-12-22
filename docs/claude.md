@@ -5,7 +5,7 @@ Use a Claude Code release with support for plugin hooks modules and a `python3` 
 | Plugin | Role |
 | --- | --- |
 | `llm-intercom` | Registers the session, connects to the broker, delivers messages, and provides the MCP tools and slash commands. |
-| `llm-intercom-display` | Shows a compact sender row for Intercom prompts in the terminal. Expand the transcript to see the message body. |
+| `llm-intercom-display` | Shows a compact sender row for Intercom prompts in the terminal. |
 
 The display plugin runs separately because Claude Code skips the submitting plugin’s own renderer. It only changes how Intercom prompts look. The model still receives an envelope identifying the sender and marking the content as untrusted.
 
@@ -29,7 +29,13 @@ Use `/intercom inbox` to preview pending messages without consuming them. Type `
 
 ## Delivery timing
 
-When Claude is idle, an incoming message can start a turn unless the sender requested quiet delivery. During a turn, `now` can interrupt work, `next` arrives after the next tool call or when the turn ends, and `later` waits until the end of the turn. Quiet mail never starts another turn. Claude can collect quiet `now` and `next` mail after a tool call. Use `intercom inbox --claim` inside the receiving session to collect quiet `later` mail explicitly.
+When Claude is idle, an incoming message starts a turn unless the sender requested quiet delivery. The plugin submits one line naming the sender's tool and reference, and the message arrives as that turn begins. During a turn, `now` can interrupt work, `next` arrives after the next tool call or when the turn ends, and `later` waits until the end of the turn. After five minutes `later` mail counts as `next`, because a turn can run for hours. Quiet mail never starts a turn. Claude receives it after a tool call, whatever its priority.
+
+Prompts you type carry no mail. You can take a queued prompt back or undo it with Esc, and a message attached to it would be lost with it.
+
+Only the main session receives messages. A subagent can peek at the inbox but cannot claim from it.
+
+A hook notice shows each sender with a short preview. Type `! intercom inbox --recent` to read whole messages. Claude Code accepts up to 10,000 characters from a hook, so a full inbox arrives in several deliveries. It saves a single longer message to a file, and the delivery tells Claude to open that file.
 
 ## Runtime paths
 

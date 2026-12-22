@@ -197,17 +197,192 @@ class StoreDeliveryTests(unittest.TestCase):
         self.db.enqueue_message("origin", "b", "direct", message_id="direct")
         self.db.enqueue_message("other", "b", "status", priority="later")
         self.db.claim_inbox("b")
-        self.db.enqueue_message("b", "origin", "direct response")
+        direct = self.db.enqueue_message("b", "origin", "direct response")
+        self.assertEqual(direct["message"]["hop_chain"], ["b"])
         self.db.rollback_claim("b", ["direct"])
+        inferred = self.db.enqueue_message("b", "origin", "after a relay", hop_chain=[])
+        self.assertEqual(inferred["message"]["hop_chain"], ["origin", "a", "b"])
         with self.assertRaises(IntercomError) as cycle:
-            self.db.enqueue_message("b", "origin", "circular", hop_chain=[])
+            self.db.enqueue_message("b", "origin", "circular", hop_chain=["origin", "a"])
         self.assertEqual(cycle.exception.code, "E_HOP_CYCLE")
         self.db.enqueue_message("b", "other", "respond", notify_when_idle=True)
         self.db.update_presence("other", status="idle")
         self.db.claim_inbox("b", priorities=["later"])
-        with self.assertRaises(IntercomError) as cycle:
-            self.db.enqueue_message("b", "origin", "still circular")
-        self.assertEqual(cycle.exception.code, "E_HOP_CYCLE")
+        still = self.db.enqueue_message("b", "origin", "still on the relay path")
+        self.assertEqual(still["message"]["hop_chain"], ["origin", "a", "b"])
+
+    def test_reading_a_relay_does_not_refuse_a_known_peer_but_a_ring_still_stops(self):
+        self.register("c")
+        self.db.enqueue_message("a", "c", "request")
+        self.db.claim_inbox("c")
+        self.db.enqueue_message("a", "b", "note")
+        self.db.claim_inbox("b")
+        self.db.enqueue_message("b", "c", "relay")
+        self.db.claim_inbox("c")
+        self.db.enqueue_message("c", "a", "report back")
+        for sid in ("a", "b", "c"):
+            self.db.mark_human_turn(sid)
+        ring, hops = ("a", "b", "c"), 0
+        with self.assertRaises(IntercomError) as err:
+            for hops in range(40):
+                self.db.enqueue_message(ring[hops % 3], ring[(hops + 1) % 3], f"hop {hops}")
+                self.db.claim_inbox(ring[(hops + 1) % 3])
+        self.assertEqual(err.exception.code, "E_HOP_DEPTH")
+        self.assertLessEqual(hops, proto.MAX_HOP_DEPTH)
+
+    def newest_receipt(self, mid):
+        return self.db.conn.execute(
+            "SELECT status FROM receipts WHERE message_id=? ORDER BY id DESC LIMIT 1", (mid,)).fetchone()[0]
+
+    def test_every_ending_leaves_a_receipt(self):
+        self.send("expired")
+        self.send("old")
+        self.send("new", supersedes="old")
+        self.db.conn.execute("UPDATE messages SET expires_at_ms=1 WHERE message_id='expired'")
+        self.db.reap_stale()
+        self.db.update_presence("b", inbound_policy="hold")
+        self.send("held")
+        self.db.conn.execute("UPDATE messages SET expires_at_ms=1 WHERE message_id='held'")
+        with self.assertRaises(IntercomError):
+            self.db.resolve_held("b", "held", approve=True)
+        self.register("b", harness="codex", scope_id="elsewhere")
+        self.assertEqual(self.db.claim_inbox("b"), [])
+        for mid, state in (("expired", "expired"), ("old", "superseded"), ("held", "expired"), ("new", "refused")):
+            with self.subTest(mid=mid):
+                self.assertEqual(self.db.get_message(mid)["state"], state)
+                self.assertEqual(self.newest_receipt(mid), state)
+
+    def test_reply_to_a_plain_message_is_not_called_late(self):
+        self.send("note")
+        self.send("question", expects_reply=True)
+        self.db.claim_inbox("b")
+        self.db.conn.execute("UPDATE ask_edges SET status='expired' WHERE message_id='question'")
+        plain = self.db.enqueue_message("b", "a", "answer to a note", reply_to="note")
+        self.assertIsNone(plain["demoted"])
+        self.assertEqual((plain["message"]["reply_to"], plain["message"]["late_reply_to"]), ("note", None))
+        late = self.db.enqueue_message("b", "a", "answer too late", reply_to="question")
+        self.assertEqual((late["demoted"], late["message"]["late_reply_to"]), ("late_reply", "question"))
+
+    def test_lapsed_question_is_named_as_one_unless_withdrawn(self):
+        for mid in ("lapsed", "withdrawn"):
+            self.send(mid, expects_reply=True)
+        self.db.conn.execute("UPDATE ask_edges SET expires_at_ms=1 WHERE message_id='lapsed'")
+        self.db.conn.execute("UPDATE ask_edges SET status='cancelled' WHERE message_id='withdrawn'")
+        shown = {m["message_id"]: proto.format_inbound_message(m) for m in self.db.claim_inbox("b")}
+        self.assertIn("This was a question", shown["lapsed"])
+        self.assertIn('expects-reply="false"', shown["lapsed"])
+        self.assertNotIn("This was a question", shown["withdrawn"])
+
+    def test_failed_claim_does_not_revive_a_superseded_message(self):
+        self.send("old")
+        self.db.claim_inbox("b", claimer="hook")
+        self.send("new", supersedes="old")
+        self.assertEqual(self.db.rollback_claim("b", ["old"], "hook"), 0)
+        self.assertEqual([m["message_id"] for m in self.db.claim_inbox("b")], ["new"])
+
+    def test_undelivered_answer_returns_to_the_inbox_only_for_its_own_claimer(self):
+        self.send("answer")
+        self.db.conn.execute("UPDATE messages SET claimed_by='ask-rpc', claimed_at_ms=1 WHERE message_id='answer'")
+        self.db.record_receipt("b", "answer", "acknowledged")
+        self.assertEqual(self.db.rollback_claim("b", ["answer"]), 0)
+        self.assertEqual(self.db.rollback_claim("b", ["answer"], "ask-rpc"), 1)
+        self.assertEqual([m["message_id"] for m in self.db.claim_inbox("b")], ["answer"])
+
+    def test_one_shot_runs_are_hidden_but_replies_still_reach_them(self):
+        self.register("run", harness="agy", meta={"headless": True})
+        self.assertNotIn("run", [p["session_id"] for p in self.db.list_peers("a", include_disconnected=True)])
+        self.assertEqual(self.db.resolve_target("run", "a")["session_id"], "run")
+        with self.assertRaises(IntercomError):
+            self.db.resolve_target("agy", "a")
+
+    def test_live_peers_come_first_and_same_names_are_told_apart(self):
+        for i in range(8):
+            self.register(f"twin-{i}", meta={"title": f"Task {i}"})
+            self.db.update_presence(f"twin-{i}", name="twin")
+        self.db.mark_disconnected("twin-0")
+        with mock.patch("time.time", return_value=proto.now_ms() / 1000 + 60):
+            self.db.update_presence("twin-0", status="disconnected")
+        rows = self.db.list_peers("a", include_disconnected=True)
+        self.assertEqual(rows[-1]["session_id"], "twin-0")
+        with self.assertRaises(IntercomError) as err:
+            self.db.resolve_target("twin", "a", show_titles=True)
+        self.assertRegex(str(err.exception), r"'Task \d'.*\+1 more")
+
+    def test_later_mail_does_not_wait_out_a_long_turn(self):
+        for mid, quiet in (("old", False), ("old-quiet", True), ("fresh", False), ("in-flight", False)):
+            self.send(mid, priority="later", no_wake=quiet)
+        self.db.claim_inbox("b", message_ids=["in-flight"])
+        self.db.conn.execute("UPDATE messages SET created_at_ms=created_at_ms-? WHERE message_id!='fresh'", (proto.LATER_WAIT_MS,))
+        self.assertEqual(self.db.claim_inbox("b", ("now", "next")), [])
+        self.db.reap_stale(is_pid_alive_fn=lambda pid: True)
+        self.assertEqual([m["message_id"] for m in self.db.claim_inbox("b", ("now", "next"))], ["old", "old-quiet"])
+        self.assertEqual([m["message_id"] for m in self.db.claim_inbox("b")], ["fresh"])
+        self.assertEqual(self.db.get_message("in-flight")["priority"], "later")
+        self.assertTrue(self.send("old", priority="later")["replayed"])
+
+    def test_title_is_not_activity(self):
+        self.db.conn.execute("UPDATE sessions SET last_seen_ms=5 WHERE session_id='b'")
+        self.db.update_presence("b", meta_patch={"title": "New title"})
+        self.assertEqual(self.db.get_session("b")["last_seen_ms"], 5)
+        self.db.update_presence("b", status="busy", meta_patch={"title": "Newer"})
+        self.assertGreater(self.db.get_session("b")["last_seen_ms"], 5)
+
+    def test_agent_cannot_relabel_its_own_row(self):
+        self.assertEqual(self.register("b", harness="cli")["harness"], "codex")
+
+    def test_reply_to_a_closed_command_line_sender_is_refused(self):
+        self.register("cli-1", harness="cli")
+        self.db.mark_disconnected("cli-1")
+        with self.assertRaises(IntercomError) as err:
+            self.db.enqueue_message("a", "cli-1", "answer")
+        self.assertEqual(err.exception.code, "E_TARGET_DISCONNECTED")
+
+    def test_earlier_unread_ignores_fresh_and_read_mail(self):
+        def earlier():
+            return self.db.earlier_unread(self.db.get_message("latest"))
+        for mid in ("waiting", "read", "gone", "latest"):
+            self.send(mid)
+        self.assertIsNone(earlier())
+        self.db.claim_inbox("b", message_ids=["read"])
+        old = proto.now_ms() - 3_600_000
+        self.db.conn.execute("UPDATE messages SET created_at_ms=? WHERE message_id!='latest'", (old,))
+        self.db.conn.execute("UPDATE messages SET expires_at_ms=? WHERE message_id='gone'", (proto.now_ms() - 1000,))
+        self.db.reap_stale()
+        self.assertEqual(earlier(), {"count": 1, "oldest_ms": old, "expired": 1})
+
+    def test_the_brokers_own_notice_is_not_mail_from_the_peer(self):
+        self.send("watched", notify_when_idle=True)
+        self.db.claim_inbox("b")
+        self.db.update_presence("b", status="idle")
+        self.db.conn.execute("UPDATE messages SET created_at_ms=1")
+        latest = self.db.enqueue_message("b", "a", "first message ever")["message"]
+        self.assertIsNone(self.db.earlier_unread(latest))
+
+    def test_a_watcher_that_has_gone_cannot_keep_its_peer_busy(self):
+        self.register("cli-1", harness="cli")
+        self.db.enqueue_message("cli-1", "b", "tell me when done", notify_when_idle=True)
+        self.db.mark_disconnected("cli-1")
+        self.db.update_presence("b", status="busy")
+        session, fired = self.db.update_presence("b", status="idle")
+        self.assertEqual((session["status"], fired), ("idle", []))
+
+    def test_a_bridge_reconnect_is_not_activity(self):
+        self.register("a", status="idle", connected=True)
+        self.db.conn.execute("UPDATE sessions SET last_seen_ms=5, connected=0")
+        self.assertEqual(self.register("a", status="idle", connected=True)["last_seen_ms"], 5)
+        self.assertGreater(self.register("a", status="busy", connected=True)["last_seen_ms"], 5)
+
+    def test_titles_are_listed_only_on_request(self):
+        self.register("other", meta={"title": "Private matter"})
+        def titles(**kwargs):
+            return [p["meta"].get("title") for p in self.db.list_peers("a", **kwargs) if p["session_id"] == "other"]
+        self.assertEqual((titles(), titles(show_titles=True)), ([None], ["Private matter"]))
+
+    def test_idle_watch_survives_the_mailbox_deadline_of_a_read_message(self):
+        self.send("watched", notify_when_idle=True)
+        self.db.claim_inbox("b")
+        self.db.conn.execute("UPDATE messages SET expires_at_ms=1 WHERE message_id='watched'")
+        self.assertEqual(len(self.db.update_presence("b", status="idle")[1]), 1)
 
     def test_held_watches_wait_for_approval_and_asks_do_not_deadlock(self):
         self.db.update_presence("b", inbound_policy="hold")

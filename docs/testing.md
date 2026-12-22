@@ -25,6 +25,6 @@ claude plugin test plugins/claude-display
 python3 -B plugins/agy/tests/test_agy_hooks.py NativePluginTests
 ```
 
-For an interactive smoke test, start two throwaway sessions, use `intercom list` to identify each peer and ask one to send a harmless question to the other. Check the recipient's sender label, expand the message, then reply. Verify the reply arrives in the originating session. Leave real work and credentials out of the test.
+For an interactive smoke test, start two throwaway sessions, use `intercom list` to identify each peer and ask one to send a harmless question to the other. Check the recipient's sender label, read the message with `intercom inbox --recent`, then reply. Verify the reply arrives in the originating session. Leave real work and credentials out of the test.
 
 If reporting a problem, include the host version, OS, Python version, the failing operation and the error code. Redact project paths, names, messages, authentication material and session identifiers.

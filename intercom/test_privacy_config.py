@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import runpy
 import stat
+import struct
 import sys
 import tempfile
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -117,15 +119,73 @@ class PrivacyConfigTests(unittest.TestCase):
         if sys.platform == "darwin":
             self.assertEqual(proto.classify_privacy_fence("~/PRIVATE"), label)
 
-    def test_ambiguous_project_slug_fails_closed(self) -> None:
+    def test_folder_name_two_roots_share_belongs_to_neither_alone(self) -> None:
         os.environ["LLM_INTERCOM_FENCES"] = '["~/one/two","~/one-two"]'
         first = proto.classify_privacy_fence("~/one/two")
         second = proto.classify_privacy_fence("~/one-two")
         self.assertTrue(first and second)
         self.assertNotEqual(first, second)
         slug = str(self.home / "one-two").replace(os.sep, "-")
-        with self.assertRaises(ValueError):
-            proto.classify_privacy_fence(str(self.home / slug))
+        shared = proto.classify_privacy_fence(str(self.home / slug))
+        self.assertEqual(shared, proto.merge_privacy_fences(first, second))
+        for label in (first, second, None):
+            self.assertFalse(proto.can_communicate_fence(label, shared))
+
+    def test_open_folder_beside_a_private_one_stays_open(self) -> None:
+        work = self.home / "work"
+        os.environ["LLM_INTERCOM_FENCES"] = json.dumps([str(work / "client"), str(work / "client-b")])
+        client, other = (proto.classify_privacy_fence(str(work / name)) for name in ("client", "client-b"))
+
+        def scratchpad(*parts: str) -> str:
+            sid = "-".join(parts)
+            folder = self.home / ".claude/projects" / proto._project_slug(str(work.joinpath(*parts)))
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{sid}.jsonl").touch()
+            return f"/tmp/claude-1/s/{proto._scratchpad_number(sid)}/scratchpad"
+
+        # Nothing on disk tells client/web from client-web, so the name stays inside.
+        self.assertEqual(proto.classify_privacy_fence(scratchpad("client", "web")), client)
+        (work / "client-web").mkdir(parents=True)
+        (work / "client-b").mkdir()
+        self.assertIsNone(proto.classify_privacy_fence(scratchpad("client-web")))
+        self.assertIsNone(proto.classify_privacy_fence(scratchpad("client-web", "src")))
+        self.assertEqual(proto.classify_privacy_fence(scratchpad("client-b")), other)
+        self.assertEqual(proto.classify_privacy_fence(scratchpad("client")), client)
+        self.assertEqual(proto.classify_privacy_fence(scratchpad("client", ".claude", "worktrees", "x")), client)
+        # With both on disk the name could be either one.
+        (work / "client" / "web").mkdir(parents=True)
+        self.assertEqual(proto.classify_privacy_fence(scratchpad("client-web")), client)
+
+    def test_accents_and_wide_characters_in_folder_names(self) -> None:
+        for name in ("Caf\u00e9", "Cafe\u0301", "\ud074\ub77c", "\U0001f512 vault", "Stra\u00dfe"):
+            os.environ["LLM_INTERCOM_FENCES"] = json.dumps([f"~/{name}"])
+            label = proto.classify_privacy_fence(f"~/{name}/x")
+            self.assertTrue(label, name)
+            forms = {name} | ({unicodedata.normalize(f, name) for f in ("NFC", "NFD")} if sys.platform == "darwin" else set())
+            for form in forms:
+                self.assertEqual(proto.classify_privacy_fence(f"~/{form}"), label, ascii(form))
+                units = str(self.home / form).encode("utf-16-le")
+                slug = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-"
+                               for u in struct.unpack(f"<{len(units) // 2}H", units))
+                self.assertEqual(proto.classify_privacy_fence(f"~/.claude/projects/{slug}/memory"), label, slug)
+            self.assertIn(proto.letters(name), proto.fenced_names())
+        self.assertIn(proto.letters("Cafe\u0301"), proto.letters("The CAF\u00c9 contract"))
+
+    def test_scratchpad_owner_is_found_in_a_custom_claude_folder(self) -> None:
+        root = str(self.home / "private")
+        os.environ.update(LLM_INTERCOM_FENCES=json.dumps([root]), CLAUDE_CONFIG_DIR=str(self.home / "claude-work"))
+        folder = self.home / "claude-work/projects" / proto._project_slug(root)
+        folder.mkdir(parents=True)
+        (folder / "owner.jsonl").touch()
+        pad = f"/tmp/claude-1/s/{proto._scratchpad_number('owner')}/scratchpad"
+        self.assertEqual(proto.classify_privacy_fence(pad), proto.classify_privacy_fence(root))
+        self.assertIn("CLAUDE_CONFIG_DIR", proto.build_clean_subprocess_env())
+
+    def test_folder_names_that_hide_titles(self) -> None:
+        (self.home / "real").mkdir()
+        (self.home / "Secret-Client").symlink_to(self.home / "real", target_is_directory=True)
+        os.environ["LLM_INTERCOM_FENCES"] = '["~/Secret-Client/", "~/_"]'
+        self.assertEqual(proto.fenced_names(), {"secretclient", "real"})
 
 
 if __name__ == "__main__":

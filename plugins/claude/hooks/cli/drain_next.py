@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Code-Mode-safe PostToolUse command hook for llm-intercom.
+"""Command hook for llm-intercom: hands waiting peer mail to the main session loop.
 
-Drains queued `now` and `next` peer messages for the main session loop and
-returns them as PostToolUse `additionalContext`. Subagent tool calls (`agent_id`
-present) are skipped so throwaway subagents never consume main-loop mail.
+UserPromptSubmit claims wakeable mail for a wake line from the mod, which starts a turn
+at once. A person's prompt claims nothing: it can be pulled back from the queue, undone
+with Esc or run as a forked command, and the mail would go with it. PostToolUse claims
+`now`, `next` and all quiet mail while a turn runs. Subagent calls (`agent_id` present)
+never claim, because they share the parent's session_id.
 
-Returns an empty result when the broker is unavailable.
-Python 3.9+ compatible, zero third-party dependencies.
+Prints nothing when there is nothing to say.
 """
 from __future__ import annotations
 
@@ -14,6 +15,15 @@ import json
 import os
 import sys
 from typing import Any, Dict
+
+# Claude Code swaps hook context over 10,000 characters for a 2 KB preview and a file. claim_inbox
+# counts each body about twice plus 4096, so this keeps several messages together under that.
+CONTEXT_LIMIT = 10_000
+CLAIM_BYTES = 23_500
+OVERSIZE_NOTE = (
+    "The peer message below is too long to show here in full. "
+    "Read the saved file named here to get the whole message before you act on it."
+)
 
 
 def _intercom_dir() -> str:
@@ -26,97 +36,96 @@ def _intercom_dir() -> str:
 def _emit(obj: Dict[str, Any]) -> None:
     line = json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
     if sys.stdout.write(line) != len(line):
-        raise BrokenPipeError("short PostToolUse write")
+        raise BrokenPipeError("short hook write")
     sys.stdout.flush()
+
+
+def _emit_context(event: str, context: str, **extra: Any) -> None:
+    _emit(dict(extra, hookSpecificOutput={"hookEventName": event, "additionalContext": context}))
 
 
 def main() -> int:
     claimed_ids = []
+    is_wake = False
     try:
-        raw = sys.stdin.read()
-        if not raw or not raw.strip():
-            _emit({})
-            return 0
-        payload = json.loads(raw)
-        if not isinstance(payload, dict):
-            _emit({})
-            return 0
-
-        # Subagent PostToolUse shares the parent session_id; never drain main-loop mail there.
-        if payload.get("agent_id"):
-            _emit({})
-            return 0
-
+        payload = json.loads(sys.stdin.read())
         session_id = str(payload.get("session_id") or "").strip()
         if not session_id:
-            _emit({})
             return 0
+        event = "UserPromptSubmit" if payload.get("hook_event_name") == "UserPromptSubmit" else "PostToolUse"
+        at_prompt = event == "UserPromptSubmit"
+        prompt = str(payload.get("prompt") or "") if at_prompt else ""
+        is_wake = prompt.startswith("Intercom wake:") and not payload.get("agent_id")
 
         intercom_dir = _intercom_dir()
         if intercom_dir not in sys.path:
             sys.path.insert(0, intercom_dir)
 
-        import client as intercom_client
         import protocol as proto
 
-        socket_path = os.path.expanduser(os.environ.get("LLM_INTERCOM_SOCKET") or proto.NATIVE_SOCKET_PATH)
-        if not socket_path or not os.path.exists(socket_path):
-            _emit({})
+        is_wake = is_wake and proto.is_wake_prompt(prompt)
+        cwd = payload.get("cwd")
+        fenced = isinstance(cwd, str) and proto.may_be_fenced(cwd)
+        may_claim = not payload.get("agent_id") and (is_wake or not at_prompt)
+        if not may_claim and not fenced:
             return 0
 
+        import client as intercom_client
+
+        socket_path = os.path.expanduser(os.environ.get("LLM_INTERCOM_SOCKET") or proto.NATIVE_SOCKET_PATH)
+        if not os.path.exists(socket_path) and not is_wake:
+            return 0
         cli = intercom_client.IntercomClient(
-            socket_path=socket_path,
-            timeout=0.4,
-            auto_start=False,
+            socket_path=socket_path, timeout=5.0 if at_prompt else 2.0, auto_start=False,
         )
-        resp = cli.claim_inbox(
-            session_id=session_id,
-            priorities=["now", "next"],
-            claimer="claude-post-tool",
-            max_count=10,
-            format_mode="busy",
-            timeout=0.4,
-        )
+        if fenced:
+            # Latch the fence before any claim. A failure here skips the claim.
+            cli.presence(session_id, cwd=cwd)
+        if not may_claim:
+            return 0
+
+        claimer = "claude-user-prompt" if at_prompt else "claude-post-tool"
+        resp = cli.call("claim_inbox", {
+            "session_id": session_id,
+            "priorities": ["now", "next", "later"] if at_prompt else ["now", "next"],
+            "include_quiet": not at_prompt,
+            "claimer": claimer,
+            "max_count": 10,
+            "max_total_bytes": CLAIM_BYTES,
+            "wake_only": is_wake,
+            "format_mode": "idle" if at_prompt else "busy",
+        })
         msgs = resp.get("messages") or []
         if not msgs:
-            _emit({})
+            if is_wake and proto.is_pointer_wake(prompt):
+                _emit({"decision": "block", "reason": "Intercom: that message was already read.",
+                       "hookSpecificOutput": {"hookEventName": event, "suppressOriginalPrompt": True}})
             return 0
         claimed_ids = [m["message_id"] for m in msgs]
 
         block = str(resp.get("formatted_block") or "").strip()
         if not block:
-            block = "\n\n".join(
-                proto.format_inbound_message(m, is_busy=True) for m in msgs
-            ).strip()
-        if not block:
             raise ValueError("empty claim result")
-
-        _emit(
-            {
-                "systemMessage": resp.get("display_notice") or proto.delivery_notice(msgs),
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": block,
-                }
-            }
-        )
-        return 0
+        if len(block.encode("utf-16-le", "surrogatepass")) // 2 > CONTEXT_LIMIT:
+            block = f"{OVERSIZE_NOTE}\n\n{block}"
+        _emit_context(event, block, systemMessage=resp.get("display_notice") or proto.delivery_notice(msgs))
     except Exception:
-        if claimed_ids:
-            try:
+        try:
+            if claimed_ids:
                 cli.rollback_claim(
                     session_id, claimed_ids,
-                    expected_claimer="claude-post-tool",
-                    detail="PostToolUse delivery failed",
-                    timeout=0.4,
+                    expected_claimer=claimer,
+                    detail=f"{event} delivery failed",
                 )
-            except Exception:
-                pass
-        try:
-            _emit({})
         except Exception:
             pass
-        return 0
+        try:
+            if is_wake:
+                _emit_context(event, "[intercom] Peer mail is waiting but could not be read just now. "
+                                     "Call intercom_check_inbox to read it.")
+        except Exception:
+            pass
+    return 0
 
 
 if __name__ == "__main__":

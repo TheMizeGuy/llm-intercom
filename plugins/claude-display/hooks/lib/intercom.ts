@@ -13,10 +13,37 @@ function decodeLabel(text: string): string {
 
 const REPLY_HINT = '\n(This peer is waiting for a reply. Use intercom_send_message with ' +
   'to set to the from-session attribute and reply_to set to the message-id attribute.)'
+const LAPSED_HINT = '\n(This was a question and its sender has stopped waiting. If an answer is still useful, use ' +
+  'intercom_send_message with to set to the from-session attribute and reply_to set to the message-id attribute.)'
 const END_MESSAGE = '\n</cross-session-message>'
+const WAKE_LINE = new RegExp('^Intercom wake: (?:message from ((?:Claude Code|Codex|Antigravity|CLI|Intercom|Pi) ' +
+  '\\[[a-f0-9]{6}\\])(, reply requested)?|(\\d+ messages?) (?:is|are) waiting)\\.$')
+const STOPPED_TURN_NOTE =
+  'A running turn was stopped for this. If no message is attached and no newer prompt has run since, continue the work that was stopped.'
 
-export function intercomRows(text: string): { heading: string; body: string }[] | undefined {
-  const rows: { heading: string; body: string }[] = []
+type Row = { heading: string; body: string }
+
+/** A wake carries no mail; the hook notice under it shows the message. Merged wakes are one line each. */
+function wakeRows(text: string): Row[] | undefined {
+  const rows: Row[] = []
+  for (const line of text.split('\n')) {
+    const last = rows[rows.length - 1]
+    if (last && line === STOPPED_TURN_NOTE) {
+      last.heading += ' · turn stopped'
+      last.body += '\n' + line
+      continue
+    }
+    const wake = WAKE_LINE.exec(line)
+    if (!wake) return undefined
+    const heading = wake[1] ? 'Message from ' + wake[1] + (wake[2] ? ' · reply requested' : '') : wake[3] + ' waiting'
+    rows.push({ heading, body: line })
+  }
+  return rows
+}
+
+export function intercomRows(text: string): Row[] | undefined {
+  if (text.startsWith('Intercom wake:')) return wakeRows(text)
+  const rows: Row[] = []
   let rest = text
   while (rest.length > 0) {
     const lead = /^Another (Claude Code|Codex|Antigravity|CLI|Intercom|Pi) session sent a message(?: while you were working)?:\n/.exec(rest)
@@ -37,7 +64,8 @@ export function intercomRows(text: string): { heading: string; body: string }[] 
       (reply[1] === 'true' ? ' · reply requested' : '')
     rows.push({ heading, body: notice ? decodeLabel(notice[1] ?? '') : printable(raw) })
     rest = rest.slice(close + END_MESSAGE.length)
-    if (reply[1] === 'true' && rest.startsWith(REPLY_HINT)) rest = rest.slice(REPLY_HINT.length)
+    const hint = reply[1] === 'true' ? REPLY_HINT : LAPSED_HINT
+    if (rest.startsWith(hint)) rest = rest.slice(hint.length)
     if (rest === '') break
     if (!rest.startsWith('\n\n') || rest.length === 2) return undefined
     rest = rest.slice(2)

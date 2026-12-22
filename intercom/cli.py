@@ -30,19 +30,19 @@ else:
     import client as intercom_client
     import protocol as proto
 
-_SESSION_ENV_KEYS = (
-    "LLM_INTERCOM_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "CODEX_THREAD_ID",
+# (harness, variable with the shell's own session, variable with its main session when that is a subagent)
+_HARNESS_ENV_KEYS = (
+    ("agy", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID"),
+    ("codex", "CODEX_THREAD_ID", "CODEX_SESSION_ID"),
 )
 
 
-def _detect_env_session_id() -> Optional[str]:
-    for key in _SESSION_ENV_KEYS:
-        val = (os.environ.get(key) or "").strip()
-        if val:
-            return val
-    return None
+def _client(args: argparse.Namespace, **kwargs: Any) -> intercom_client.IntercomClient:
+    return intercom_client.IntercomClient(socket_path=args.socket, via_cli=True, **kwargs)
+
+
+def _env(key: str) -> str:
+    return os.environ.get(key, "").strip()
 
 
 def _short_path(path: str) -> str:
@@ -105,16 +105,49 @@ def _resolve_session_token(args: argparse.Namespace) -> Optional[str]:
     return env_tok or None
 
 
+def _calling_session(cli: intercom_client.IntercomClient, named: bool = False) -> Tuple[str, Optional[str]]:
+    """The session this shell speaks for and its token, or ("", None) in a plain terminal.
+
+    A harness names its session in every shell it starts, and whatever is started there inherits the name.
+    So a name counts only for the harness that owns this process, or when no session does. A subagent's
+    shell speaks for its main session, because only that inbox is ever read. `named` asks for the shell's
+    own name instead, for commands that take mail or change a session.
+    """
+    if _env("LLM_INTERCOM_SESSION_ID"):
+        return _env("LLM_INTERCOM_SESSION_ID"), None
+    caller = cli.call("resolve_caller")
+    if caller.get("unverified"):
+        raise intercom_client.IntercomClientError(
+            "E_CALLER_UNVERIFIED", "Could not check which session this shell belongs to. Try again in a few seconds."
+        )
+    found = caller.get("session") or {}
+    owner = found.get("harness") or caller.get("harness")
+    for harness, own_key, main_key in _HARNESS_ENV_KEYS:
+        if _env(own_key) and owner in (None, harness):
+            sid = _env(own_key) if named else _env(main_key) or _env(own_key)
+            return sid, caller.get("session_token") if sid == found.get("session_id") else None
+    if named:
+        return "", None
+    if caller.get("ambiguous"):
+        raise intercom_client.IntercomClientError(
+            "E_AMBIGUOUS_CALLER", "Several sessions share this process. Name yours with --from (or --session)."
+        )
+    return str(found.get("session_id") or ""), caller.get("session_token")
+
+
 def _resolve_sender_session(
     cli: intercom_client.IntercomClient,
     explicit_from: Optional[str],
     explicit_token: Optional[str] = None,
 ) -> Tuple[str, Optional[str], bool]:
     """Return (session_id, session_token, is_ephemeral). Registers ephemeral CLI session if needed."""
-    sid = (explicit_from or "").strip() or _detect_env_session_id()
+    sid = (explicit_from or "").strip()
+    if not sid:
+        sid, proven = _calling_session(cli)
+        explicit_token = explicit_token or proven
     if sid:
         # A long-running thread may predate installation of the SessionStart hook.
-        if sid == (os.environ.get("CODEX_THREAD_ID") or "").strip():
+        if _env("CODEX_THREAD_ID") and sid == (_env("CODEX_SESSION_ID") or _env("CODEX_THREAD_ID")):
             try:
                 known = cli.find_peer(sid, session_id=sid, session_token=explicit_token)["peer"]
             except intercom_client.IntercomClientError as exc:
@@ -160,6 +193,7 @@ def _cleanup_ephemeral(
 
 
 def _render_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    rows = [[" ".join(proto.terminal_text(cell).split()) for cell in row] for row in rows]
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
@@ -188,9 +222,10 @@ def _peer_location(peer: Dict[str, Any]) -> str:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
-    eff_sid = args.session or _detect_env_session_id()
-    token = _resolve_session_token(args)
+    cli = _client(args)
+    # List what `send` from this shell can reach, not what an outsider sees.
+    eff_sid, proven = (args.session, None) if args.session else _calling_session(cli)
+    token = _resolve_session_token(args) or proven
     cwd = os.getcwd()
     payload: Dict[str, Any] = {
         "include_disconnected": bool(args.all),
@@ -207,7 +242,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         payload["harness"] = args.harness
 
     resp = cli.list_peers(**payload)
-    peers = resp.get("peers") or []
+    peers = [p for p in resp.get("peers") or [] if not eff_sid or p.get("session_id") != eff_sid]
 
     if args.json:
         _print_json(resp)
@@ -235,24 +270,36 @@ def _cmd_list(args: argparse.Namespace) -> int:
         tier = str(p.get("delivery_tier") or "hook")
         model = str(p.get("model") or "-")
         loc = _peer_location(p)
-        rows.append([f"{name} [{ref}]", harness, status_str, tier, model, loc])
+        title = _truncate(str((p.get("meta") or {}).get("title") or ""), 60)
+        rows.append([f"{name} [{ref}]", harness, status_str, tier, model, "" if loc == name else loc, title])
 
-    print(
-        _render_table(
-            ("NAME [REF]", "HARNESS", "STATUS", "TIER", "MODEL", "LOCATION"),
-            rows,
-        )
-    )
+    headers = ("NAME [REF]", "HARNESS", "STATUS", "TIER", "MODEL", "LOCATION", "TITLE")
+    used = [i for i in range(len(headers)) if any(row[i] for row in rows)]
+
+    def table() -> str:
+        return _render_table([headers[i] for i in used], [[row[i] for i in used] for row in rows])
+
+    for name in ("TIER", "MODEL", "LOCATION"):
+        if not sys.stdout.isatty() or max(map(len, table().splitlines())) <= shutil.get_terminal_size().columns:
+            break
+        used = [i for i in used if headers[i] != name]
+    print(table())
     return 0
+
+
+def _print_delivery(resp: Dict[str, Any], priority: str, no_wake: bool = False) -> None:
+    for line in proto.describe_delivery(resp, priority, no_wake):
+        print(f"  {line}")
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
     text = _read_message_text(args.message)
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
+    cli = _client(args)
     token = _resolve_session_token(args)
     from_sid, eff_token, is_ephemeral = _resolve_sender_session(
         cli, args.from_session, token
     )
+    args.one_off = is_ephemeral
     extra: Dict[str, Any] = {}
     if eff_token:
         extra["session_token"] = eff_token
@@ -284,6 +331,7 @@ def _cmd_send(args: argparse.Namespace) -> int:
     demoted = resp.get("demoted")
     extra = f" [demoted={demoted}]" if demoted else ""
     print(f"Sent {msg_id} -> {target} (state={state}, delivery={delivery}){extra}")
+    _print_delivery(resp, args.priority, bool(args.no_wake))
     return 0
 
 
@@ -293,11 +341,12 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         raise intercom_client.IntercomClientError("E_INVALID_REQUEST", "Timeout must be finite")
     timeout_s = min(max(1.0, args.timeout), proto.MAX_ASK_TIMEOUT_MS / 1000.0)
     timeout_ms = int(timeout_s * 1000)
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
+    cli = _client(args)
     token = _resolve_session_token(args)
     from_sid, eff_token, is_ephemeral = _resolve_sender_session(
         cli, args.from_session, token
     )
+    args.one_off = is_ephemeral
     extra: Dict[str, Any] = {}
     if eff_token:
         extra["session_token"] = eff_token
@@ -334,11 +383,12 @@ def _cmd_ask(args: argparse.Namespace) -> int:
 
 def _cmd_reply(args: argparse.Namespace) -> int:
     text = _read_message_text(args.message)
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
+    cli = _client(args)
     token = _resolve_session_token(args)
     from_sid, eff_token, is_ephemeral = _resolve_sender_session(
         cli, args.from_session, token
     )
+    args.one_off = is_ephemeral
     try:
         resp = cli.reply(
             from_session=from_sid,
@@ -363,6 +413,7 @@ def _cmd_reply(args: argparse.Namespace) -> int:
     demoted = resp.get("demoted")
     extra = f" [demoted={demoted}]" if demoted else ""
     print(f"Replied {msg_id} -> {target} (state={state}){extra}")
+    _print_delivery(resp, args.priority)
     return 0
 
 
@@ -384,17 +435,17 @@ def _parse_priorities(raw: Optional[str]) -> List[str]:
 
 
 def _cmd_inbox(args: argparse.Namespace) -> int:
-    sid = args.session or _detect_env_session_id()
+    sid, proven = (args.session, None) if args.session else _calling_session(
+        _client(args, auto_start=False), named=args.claim)
     if not sid:
         raise SystemExit(
             "Error: session ID required (pass --session SID or set LLM_INTERCOM_SESSION_ID)."
         )
-    token = _resolve_session_token(args)
+    token = _resolve_session_token(args) or proven
     if args.recent:
         if args.claim or args.include_held or args.priorities:
             raise SystemExit("--recent shows delivered messages only")
-        cli = intercom_client.IntercomClient(socket_path=args.socket, auto_start=False,
-                                             timeout=0.2 if args.brief else 2.0)
+        cli = _client(args, auto_start=False, timeout=0.2 if args.brief else 2.0)
         recent = cli.call("recent_inbox", {"session_id": sid, "session_token": token, "brief": args.brief})
         if args.json:
             _print_json(recent)
@@ -407,7 +458,7 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     if args.brief:
         raise SystemExit("--brief requires --recent")
     prios = _parse_priorities(args.priorities)
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
+    cli = _client(args)
 
     if args.claim:
         claimer = proto.new_id("cli-")
@@ -467,14 +518,14 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
 
 
 def _cmd_approve_reject(args: argparse.Namespace, approve: bool) -> int:
-    sid = args.session or _detect_env_session_id()
+    cli = _client(args)
+    sid = args.session or _calling_session(cli, named=True)[0]
     if not sid:
         raise SystemExit(
             "Error: --session SID is required (or set LLM_INTERCOM_SESSION_ID)."
         )
     token = _resolve_session_token(args)
     op = "approve_held" if approve else "reject_held"
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
     payload: Dict[str, Any] = {"session_id": sid, "message_id": args.id}
     if token:
         payload["session_token"] = token
@@ -488,13 +539,13 @@ def _cmd_approve_reject(args: argparse.Namespace, approve: bool) -> int:
 
 
 def _cmd_cancel(args: argparse.Namespace) -> int:
-    sid = args.from_session or _detect_env_session_id()
+    cli = _client(args)
+    sid, proven = (args.from_session, None) if args.from_session else _calling_session(cli)
+    token = _resolve_session_token(args) or proven
     if not sid:
         raise SystemExit(
             "Error: --from SID is required (or set LLM_INTERCOM_SESSION_ID)."
         )
-    token = _resolve_session_token(args)
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
     resp = cli.cancel(from_session=sid, message_id=args.id, session_token=token)
     if args.json:
         _print_json(resp)
@@ -507,7 +558,8 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def _cmd_rename(args: argparse.Namespace) -> int:
-    sid = args.session or _detect_env_session_id()
+    cli = _client(args)
+    sid = args.session or _calling_session(cli, named=True)[0]
     if not sid:
         raise SystemExit(
             "Error: --session SID is required (or set LLM_INTERCOM_SESSION_ID)."
@@ -528,7 +580,6 @@ def _cmd_rename(args: argparse.Namespace) -> int:
         )
     if token:
         updates["session_token"] = token
-    cli = intercom_client.IntercomClient(socket_path=args.socket)
     resp = cli.presence(sid, **updates)
     if args.json:
         _print_json(resp)
@@ -560,9 +611,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"Broker: stopped ({args.socket})")
         return 1
 
-    cli = intercom_client.IntercomClient(
-        socket_path=args.socket, timeout=2.0, auto_start=False
-    )
+    cli = _client(args, timeout=2.0, auto_start=False)
     doc: Dict[str, Any] = {}
     try:
         doc = cli.doctor()
@@ -650,9 +699,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     broker_doc: Optional[Dict[str, Any]] = None
     broker_err: Optional[str] = None
     if health is not None:
-        cli = intercom_client.IntercomClient(
-            socket_path=args.socket, timeout=3.0, auto_start=False
-        )
+        cli = _client(args, timeout=3.0, auto_start=False)
         try:
             broker_doc = cli.doctor()
         except Exception as exc:
@@ -673,6 +720,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "on_path": bool(cli_on_path and os.path.realpath(cli_on_path) == cli_real),
         "ok": os.access(cli_real, os.R_OK) and sys.version_info >= (3, 10),
     }
+    ps_path = shutil.which("ps")
     config_error = None
     try:
         proto.validate_privacy_config()
@@ -689,6 +737,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         and native_sock_check["ok"]
         and cli_check["ok"]
         and config_error is None
+        and ps_path is not None
     )
     report: Dict[str, Any] = {
         "ok": overall_ok,
@@ -701,6 +750,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "native_socket": native_sock_check,
             "cli": cli_check,
             "privacy_config": {"ok": config_error is None, "error": config_error},
+            "ps": {"ok": ps_path is not None, "path": ps_path},
         },
         "python": sys.version.split()[0],
         "broker_log": os.path.join(state_dir, "broker.log"),
@@ -736,6 +786,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print("       Running from source. No installation required.")
     print(f"{_tag(config_error is None)} privacy configuration: {config_error or 'valid'}")
+    print(f"{_tag(ps_path is not None)} ps: {ps_path or 'not found. Intercom needs it to tell sessions apart.'}")
     if health is None:
         print(f"       Run 'intercom broker start' or start the broker from source. Log: {report['broker_log']}")
     if broker_doc:
@@ -1297,6 +1348,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     args.socket = os.path.abspath(os.path.expanduser(args.socket))
     want_json = bool(getattr(args, "json", False))
+    if getattr(args, "message_id", "") is None:
+        args.message_id = proto.new_id("msg_")
     try:
         return int(args.func(args))
     except intercom_client.IntercomClientError as exc:
@@ -1307,10 +1360,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error [{exc.code}]: {proto.sanitize_attr(safe, None)}", file=sys.stderr)
         return 1
     except intercom_client.BrokerUnavailableError as exc:
+        text = str(exc)
+        if hasattr(args, "one_off") and not isinstance(
+            exc.__cause__, (ConnectionRefusedError, FileNotFoundError)
+        ):
+            text += ". It may have been delivered."
+            if not args.one_off:  # a one-off sender gets a new ID on every run
+                text += f" To retry, repeat it with --message-id {args.message_id}"
         if want_json:
-            _print_json({"ok": False, "code": "E_BROKER_UNAVAILABLE", "error": str(exc)})
+            _print_json({"ok": False, "code": "E_BROKER_UNAVAILABLE", "error": text})
         else:
-            print(f"Error [E_BROKER_UNAVAILABLE]: {exc}", file=sys.stderr)
+            print(f"Error [E_BROKER_UNAVAILABLE]: {text}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

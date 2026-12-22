@@ -498,6 +498,8 @@ class IntercomStore:
                     else existing["permission_mode"]
                 )
                 eff_policy = inbound_policy or existing["inbound_policy"]
+                # The owner gate reads this column, so a registered agent cannot relabel itself.
+                eff_harness = harness if existing["harness"] == "other" else existing["harness"]
                 eff_tier = delivery_tier
                 if (
                     prev_connected and existing["delivery_tier"] == "push"
@@ -533,7 +535,7 @@ class IntercomStore:
                     """,
                     (
                         ref,
-                        harness,
+                        eff_harness,
                         eff_name,
                         norm_cwd,
                         repo_root,
@@ -552,7 +554,9 @@ class IntercomStore:
                         existing["last_claimed_hop_chain_json"]
                         if (prev_fence, existing["scope_id"]) == (eff_fence, eff_scope) else "[]",
                         eff_connected,
-                        ts,
+                        # A bridge that reconnects to an idle session is not activity.
+                        existing["last_seen_ms"] if connected and prev_pid == pid and
+                        status == existing["status"] == "idle" else ts,
                         ts if status == "disconnected" else None,
                         json.dumps(merged_ws, separators=(",", ":")),
                         eff_token,
@@ -678,8 +682,12 @@ class IntercomStore:
         meta_patch: Optional[Dict[str, Any]] = None,
         repo_root: Any = _UNSET,
         git_branch: Any = _UNSET,
+        fence_paths: Sequence[str] = (),
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-        """Update session fields and pop any idle_watches if transitioning to idle."""
+        """Update session fields and pop any idle_watches if transitioning to idle.
+
+        `fence_paths` are folders a subagent works in: with `cwd` they add their fences and are not stored.
+        """
         norm_cwd = proto.normalize_path(cwd) if cwd is not None else None
         if norm_cwd is not None and (repo_root is _UNSET or git_branch is _UNSET):
             r_root, r_branch = proto.resolve_git_info(norm_cwd)
@@ -696,8 +704,11 @@ class IntercomStore:
             ).fetchone()
             if not row:
                 raise IntercomError("E_SESSION_NOT_FOUND", f"Unknown session: {session_id}")
+            # A new title alone is not activity, and the peer list shows this column as an age.
+            only_meta = meta_patch and all(v is None for v in (
+                status, status_detail, name, model, cwd, permission_mode, inbound_policy, delivery_tier, connected))
             sets: List[str] = ["last_seen_ms = ?"]
-            params: List[Any] = [ts]
+            params: List[Any] = [row["last_seen_ms"] if only_meta else ts]
 
             if status is not None and status in proto.VALID_STATUSES:
                 sets.append("status = ?")
@@ -722,7 +733,7 @@ class IntercomStore:
                     existing_ws = json.loads(row["workspace_paths_json"] or "[]")
                 except Exception:
                     existing_ws = []
-                new_fence = proto.classify_privacy_fence(norm_cwd, existing_ws)
+                new_fence = proto.classify_privacy_fence(norm_cwd, [*existing_ws, *fence_paths])
                 # Sticky one-way fence latch: never clear an existing fence
                 eff_fence = proto.merge_privacy_fences(row["privacy_fence"], new_fence)
                 if eff_fence != row["privacy_fence"]:
@@ -768,7 +779,7 @@ class IntercomStore:
                     JOIN sessions watcher ON watcher.session_id = w.watcher_session
                     WHERE w.target_session = ? AND w.fired_at_ms IS NULL
                       AND m.state NOT IN ('held','cancelled','superseded','expired','refused')
-                      AND m.expires_at_ms > ? AND m.cancel_requested = 0
+                      AND (m.state IN ('injected','acknowledged') OR m.expires_at_ms > ?) AND m.cancel_requested = 0
                       AND m.sender_fence IS s.privacy_fence AND m.sender_scope IS s.scope_id
                       AND m.sender_fence IS watcher.privacy_fence AND m.sender_scope IS watcher.scope_id
                     """,
@@ -786,7 +797,7 @@ class IntercomStore:
                             priority="later", hop_chain=[], bypass_loop_breaker=True,
                         )
                     except IntercomError as exc:
-                        if exc.code != "E_TARGET_REFUSED":
+                        if exc.code not in ("E_TARGET_REFUSED", "E_TARGET_DISCONNECTED"):
                             raise
                         notice = None
                     self.conn.execute("UPDATE idle_watches SET fired_at_ms=? WHERE id=?", (ts, watch["id"]))
@@ -839,6 +850,7 @@ class IntercomStore:
         harness: Optional[str] = None,
         scope_id: Optional[str] = None,
         caller_repo_root: Any = _UNSET,
+        show_titles: bool = False,
     ) -> List[Dict[str, Any]]:
         caller = self.get_session(caller_session_id) if caller_session_id else None
         caller_fence = caller["privacy_fence"] if caller else None
@@ -849,7 +861,9 @@ class IntercomStore:
         elif not caller_repo and caller_cwd:
             caller_repo, _ = proto.resolve_git_info(caller_cwd)
 
-        clauses: List[str] = []
+        # A one-shot run stays registered (the owner gate and reply routing need its row) but has no next turn.
+        clauses: List[str] = ["json_extract(meta_json, '$.headless') IS NULL",
+                              "NOT (harness = 'cli' AND status = 'disconnected')"]
         params: List[Any] = []
         if not include_disconnected:
             clauses.append("status != 'disconnected'")
@@ -872,11 +886,15 @@ class IntercomStore:
             clauses.append("repo_root = ?")
             params.append(caller_repo)
 
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.conn.execute(
-            f"SELECT * FROM sessions {where} ORDER BY last_seen_ms DESC", params
+            f"SELECT * FROM sessions WHERE {' AND '.join(clauses)} "
+            "ORDER BY status = 'disconnected', last_seen_ms DESC", params
         ).fetchall()
-        return [_row_to_session(r) for r in rows]
+        peers = [_row_to_session(r) for r in rows]
+        if not show_titles:
+            for peer in peers:
+                peer["meta"].pop("title", None)
+        return peers
 
     def resolve_target(
         self,
@@ -885,6 +903,7 @@ class IntercomStore:
         caller_cwd: Optional[str] = None,
         scope_id: Optional[str] = None,
         allow_disconnected: bool = True,
+        show_titles: bool = False,
     ) -> Dict[str, Any]:
         q = (query or "").strip()
         if not q:
@@ -935,10 +954,14 @@ class IntercomStore:
             cand = live if live else matches
             if len(cand) == 1:
                 return cand[0]
-            choices = [
-                f"{m.get('name') or m['session_id'][:12]} [{m['ref']}] ({m['harness']})"
-                for m in cand[:6]
-            ]
+            choices = []
+            for m in cand[:6]:
+                meta = m.get("meta")
+                title = show_titles and (meta if meta is not None else json.loads(m["meta_json"] or "{}")).get("title")
+                choices.append(f"{m.get('name') or m['session_id'][:12]} [{m['ref']}] ({m['harness']})"
+                               + (f" {str(title)[:60]!r}" if title else ""))
+            if len(cand) > 6:
+                choices.append(f"+{len(cand) - 6} more")
             raise IntercomError(
                 "E_AMBIGUOUS_TARGET",
                 f"Ambiguous target {label!r}; matches: {', '.join(choices)}. Disambiguate using 'name [ref]'.",
@@ -967,8 +990,9 @@ class IntercomStore:
         # Preserve Unicode case matching without decoding every peer's workspace and metadata.
         candidates = self.conn.execute(
             """
-            SELECT session_id, name, harness, status, ref FROM sessions
+            SELECT session_id, name, harness, status, ref, meta_json FROM sessions
             WHERE privacy_fence IS ? AND scope_id IS ? AND session_id IS NOT ?
+              AND json_extract(meta_json, '$.headless') IS NULL
               AND (? OR status!='disconnected') AND (? IS NULL OR harness=?)
             ORDER BY last_seen_ms DESC
             """,
@@ -1060,14 +1084,19 @@ class IntercomStore:
         msg = _row_to_message(row)
         if msg["expects_reply"]:
             msg["expects_reply"] = self.ask_is_open(msg["message_id"])
+            if not msg["expects_reply"]:
+                msg["ask_expired"] = self.ask_is_open(msg["message_id"], lapsed=True)
         return msg
 
-    def ask_is_open(self, message_id: str) -> bool:
+    def ask_is_open(self, message_id: str, lapsed: bool = False) -> bool:
+        """True while the asker waits; with `lapsed`, True once it stopped waiting without withdrawing."""
+        state = "(a.status='expired' OR (a.status='open' AND a.expires_at_ms<=?))" if lapsed else (
+            "a.status='open' AND a.expires_at_ms>?")
         return self.conn.execute(
-            """SELECT 1 FROM ask_edges a JOIN messages m ON a.message_id=m.message_id
+            f"""SELECT 1 FROM ask_edges a JOIN messages m ON a.message_id=m.message_id
                JOIN sessions s ON s.session_id=a.from_session
                JOIN sessions t ON t.session_id=a.to_session
-               WHERE a.message_id=? AND a.status='open' AND a.expires_at_ms>?
+               WHERE a.message_id=? AND {state}
                  AND m.sender_fence IS s.privacy_fence AND m.sender_scope IS s.scope_id
                  AND m.sender_fence IS t.privacy_fence AND m.sender_scope IS t.scope_id""",
             (message_id, proto.now_ms()),
@@ -1200,6 +1229,7 @@ class IntercomStore:
                         "target": target,
                         "replayed": True,
                         "demoted": "late_reply" if existing_msg["late_reply_to"] else None,
+                        "superseded_matched": None,
                     }
                 raise IntercomError(
                     "E_MESSAGE_ID_REUSE",
@@ -1210,6 +1240,11 @@ class IntercomStore:
                 "SELECT 1 FROM messages WHERE reply_to = ? LIMIT 1", (msg_id,)
             ).fetchone():
                 raise IntercomError("E_MESSAGE_ID_REUSE", "Message ID still has a retained reply")
+            if target["harness"] == "cli" and target["status"] == "disconnected":
+                raise IntercomError(
+                    "E_TARGET_DISCONNECTED",
+                    "Not sent: that was a one-off command-line sender. Its mailbox is closed and nobody can read a reply.",
+                )
 
             # 2. Verify whether reply_to matches a REAL open ask_edge BEFORE policy / loop checks
             effective_reply_to = reply_to
@@ -1240,7 +1275,8 @@ class IntercomStore:
                     and int(edge["expires_at_ms"]) > ts
                 ):
                     is_valid_open_reply = True
-                else:
+                elif not edge or edge["status"]:
+                    # A known message that never asked for a reply keeps its plain reply_to link.
                     late_reply_to = effective_reply_to
                     effective_reply_to = None
                     demoted = "late_reply"
@@ -1291,15 +1327,17 @@ class IntercomStore:
             # Only broker-generated idle notices have no relay path.
             if not bypass_loop_breaker and (not chain or chain[-1] != from_session):
                 chain.append(from_session)
-            if to_session in chain:
+            # An inherited path is only a guess from the last mail read. It counts toward the depth
+            # limit, which stops a real ring, but cannot refuse a peer the sender may simply know.
+            if hop_chain and to_session in chain:
                 raise IntercomError(
-                    "E_HOP_CYCLE",
-                    f"Hop-chain cycle detected ({' -> '.join(chain)} -> {to_session}).",
+                    "E_HOP_CYCLE", "Not sent: the supplied hop_chain already includes this peer (hop-chain cycle)."
                 )
             if len(chain) > proto.MAX_HOP_DEPTH:
                 raise IntercomError(
                     "E_HOP_DEPTH",
-                    f"Hop-chain exceeded maximum depth ({proto.MAX_HOP_DEPTH}).",
+                    f"Not sent: this message was relayed through {proto.MAX_HOP_DEPTH} sessions with no human turn. "
+                    "A human prompt in this session clears it.",
                 )
 
             # Duplicate suppression (consecutive identical message within 10s)
@@ -1339,6 +1377,8 @@ class IntercomStore:
                     (f"superseded by {msg_id}", supersedes, from_session, to_session, sender_fence, sender_scope),
                 )
                 superseded_matched = cur_sup.rowcount > 0
+                if superseded_matched:
+                    self._add_receipt(supersedes, to_session, "superseded", f"superseded by {msg_id}", ts)
 
             # Initial state (valid open-ask replies bypass hold so ask() doesn't hang)
             init_state = (
@@ -1437,8 +1477,31 @@ class IntercomStore:
                 "target": target,
                 "replayed": False,
                 "demoted": demoted,
-                "superseded_matched": superseded_matched,
+                "superseded_matched": superseded_matched if supersedes else None,
             }
+
+    def _add_receipt(self, message_id: str, session_id: str, status: str, detail: Optional[str], ts: int) -> None:
+        self.conn.execute(
+            "INSERT INTO receipts (message_id, session_id, status, detail, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+            (message_id, session_id, status, detail, ts),
+        )
+
+    def earlier_unread(self, message: Dict[str, Any]) -> Optional[Dict[str, int]]:
+        """Mail from this sender to this peer that has waited over ten minutes, or expired unread today."""
+        ts = proto.now_ms()
+        row = self.conn.execute(
+            """SELECT COUNT(*) AS n, SUM(state!='expired') AS waiting,
+                      MIN(CASE WHEN state!='expired' THEN created_at_ms END) AS oldest FROM messages
+               WHERE to_session=? AND from_session=? AND message_id!=? AND cancel_requested=0
+                 AND sender_fence IS ? AND sender_scope IS ? AND created_at_ms<=?
+                 AND hop_chain_json!='[]'  -- the broker's own idle notices have no path
+                 AND (state IN ('queued','socket_delivered') OR (state='expired' AND expires_at_ms>?))""",
+            (message["to_session"], message["from_session"], message["message_id"], message["sender_fence"],
+             message["sender_scope"], ts - 600_000, ts - proto.MAILBOX_TTL_MS),
+        ).fetchone()
+        if not row["n"]:
+            return None
+        return {"count": int(row["waiting"]), "oldest_ms": row["oldest"], "expired": int(row["n"] - row["waiting"])}
 
     def claim_inbox(
         self,
@@ -1451,16 +1514,20 @@ class IntercomStore:
         max_total_bytes: int = proto.MAX_CLAIM_RESPONSE_BYTES,
         pending_delivery: Optional[str] = None,
         wake_only: bool = False,
+        include_quiet: bool = False,
     ) -> List[Dict[str, Any]]:
         """Claim the eligible prefix in priority order within the wire budget."""
         prios = [p for p in priorities if p in proto.VALID_PRIORITIES]
         if not prios:
             raise IntercomError("E_INVALID_REQUEST", "No valid priorities supplied")
         params: List[Any] = [session_id, proto.now_ms(), *prios]
+        chosen = f"priority IN ({','.join('?' for _ in prios)})"
+        if include_quiet:
+            chosen = f"({chosen} OR no_wake=1)"
         where = f"""
             to_session = ? AND state IN ('queued', 'socket_delivered')
             AND claimed_at_ms IS NULL AND cancel_requested = 0
-            AND expires_at_ms > ? AND priority IN ({','.join('?' for _ in prios)})
+            AND expires_at_ms > ? AND {chosen}
         """
         if wake_only:
             where += " AND no_wake=0"
@@ -1488,6 +1555,14 @@ class IntercomStore:
             if not sess:
                 raise IntercomError("E_SESSION_NOT_FOUND", "Unknown inbox")
             # Refuse stale mail before LIMIT so it cannot obscure eligible rows.
+            self.conn.execute(
+                f"""
+                INSERT INTO receipts (message_id, session_id, status, detail, created_at_ms)
+                SELECT message_id, to_session, 'refused', 'privacy_fence changed before delivery', ? FROM messages
+                WHERE {where} AND (sender_fence IS NOT ? OR sender_scope IS NOT ?)
+                """,
+                [ts, *params, sess["privacy_fence"], sess["scope_id"]],
+            )
             self.conn.execute(
                 f"""
                 UPDATE messages SET state='refused', detail='privacy_fence changed before delivery'
@@ -1616,16 +1691,18 @@ class IntercomStore:
             ts = proto.now_ms()
             id_ph = ",".join("?" for _ in ids)
             base_params: List[Any] = [session_id, *ids]
-            extra = ""
+            extra = " AND state = 'injected'"
+            if expected_claimer == "ask-rpc":
+                # An answer the asker's harness dropped goes back to its inbox as ordinary mail.
+                extra = " AND state IN ('injected','acknowledged')"
             if expected_claimer:
-                extra = " AND claimed_by = ?"
+                extra += " AND claimed_by = ?"
                 base_params.append(expected_claimer)
 
             rows = self.conn.execute(
                 f"""
                 SELECT message_id, cancel_requested, claim_batch, claim_turn, claimed_at_ms, expires_at_ms
-                FROM messages WHERE to_session = ? AND message_id IN ({id_ph})
-                  AND state = 'injected'{extra}
+                FROM messages WHERE to_session = ? AND message_id IN ({id_ph}){extra}
                 """,
                 base_params,
             ).fetchall()
@@ -1636,12 +1713,17 @@ class IntercomStore:
                 f"""
                 UPDATE messages
                 SET state = CASE WHEN cancel_requested THEN 'cancelled'
+                                 WHEN EXISTS (SELECT 1 FROM messages n WHERE n.supersedes=messages.message_id
+                                              AND n.from_session=messages.from_session AND n.to_session=messages.to_session
+                                              AND n.sender_fence IS messages.sender_fence
+                                              AND n.sender_scope IS messages.sender_scope
+                                              AND n.state NOT IN ('held','cancelled','refused','expired')) THEN 'superseded'
                                  WHEN expires_at_ms<=? THEN 'expired' ELSE 'queued' END,
                     detail = CASE WHEN cancel_requested THEN 'cancelled before delivery completed'
                                   WHEN expires_at_ms<=? THEN 'ttl expired' ELSE ? END,
-                    claimed_by=NULL, claimed_at_ms=NULL, injected_at_ms=NULL,
+                    claimed_by=NULL, claimed_at_ms=NULL, injected_at_ms=NULL, acked_at_ms=NULL,
                     wake_dispatched_at_ms=NULL, claim_batch=NULL, claim_turn=NULL, pending_delivery=NULL
-                WHERE to_session = ? AND message_id IN ({id_ph}) AND state = 'injected'{extra}
+                WHERE to_session = ? AND message_id IN ({id_ph}){extra}
                 """,
                 [ts, ts, detail or "claim rolled back", *base_params],
             )
@@ -1687,8 +1769,12 @@ class IntercomStore:
                     """,
                     (sum(batch > 0 for batch in batches), chain, session_id),
                 )
+            requeued = self.conn.execute(
+                f"SELECT COUNT(*) FROM messages WHERE to_session=? AND state='queued' AND message_id IN ({id_ph})",
+                [session_id, *(r["message_id"] for r in rows), *([""] * (len(ids) - len(rows)))],
+            ).fetchone()[0]
             self._commit()
-            return sum(not row["cancel_requested"] and row["expires_at_ms"] > ts for row in rows)
+            return int(requeued)
         except Exception:
             self._rollback()
             raise
@@ -1895,6 +1981,7 @@ class IntercomStore:
                     "UPDATE messages SET state='expired', detail='ttl expired' WHERE message_id=?",
                     (message_id,),
                 )
+                self._add_receipt(message_id, session_id, "expired", "ttl expired", ts)
                 self._commit()
                 raise IntercomError("E_INVALID_STATE", "Held message has expired")
             new_state = "queued" if approve else "refused"
@@ -2025,7 +2112,7 @@ class IntercomStore:
         is_pid_alive_fn: Callable[[int], bool] = proto.is_pid_alive,
         stale_hook_ms: int = 3_600_000,
     ) -> Dict[str, Any]:
-        """Reap dead-PID sessions, expire old messages/asks, and prune 7d-old history."""
+        """Reap dead-PID sessions, expire old messages/asks, stop `later` mail waiting, and prune 7d-old history."""
         reaped_sessions_list: List[Dict[str, Any]] = []
         expired_messages = 0
         expired_asks = 0
@@ -2060,6 +2147,14 @@ class IntercomStore:
                     sess_dict["connected"] = False
                     reaped_sessions_list.append(sess_dict)
 
+            self.conn.execute(
+                """
+                INSERT INTO receipts (message_id, session_id, status, detail, created_at_ms)
+                SELECT message_id, to_session, 'expired', 'ttl expired', ? FROM messages
+                WHERE state IN ('queued', 'held', 'socket_delivered') AND expires_at_ms <= ?
+                """,
+                (ts, ts),
+            )
             cur_m = self.conn.execute(
                 """
                 UPDATE messages SET state='expired', detail='ttl expired'
@@ -2068,6 +2163,15 @@ class IntercomStore:
                 (ts,),
             )
             expired_messages = cur_m.rowcount
+
+            self.conn.execute(
+                """
+                UPDATE messages SET priority='next'
+                WHERE priority='later' AND state IN ('queued', 'socket_delivered')
+                  AND claimed_at_ms IS NULL AND created_at_ms <= ?
+                """,
+                (ts - proto.LATER_WAIT_MS,),
+            )
 
             cur_a = self.conn.execute(
                 "UPDATE ask_edges SET status='expired' WHERE status='open' AND expires_at_ms <= ?",

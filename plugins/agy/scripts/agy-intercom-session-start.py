@@ -35,7 +35,8 @@ def main() -> int:
             return 0
 
         conv_id = str(payload.get("conversationId") or "").strip()
-        if not conv_id or not common.is_root_conversation(conv_id):
+        if not conv_id or not common.is_root_conversation(conv_id, payload):
+            common.latch_root_fence(payload)
             common.emit_json({})
             return 0
 
@@ -52,6 +53,7 @@ def main() -> int:
         delivery_tier = "push" if will_spawn_relay else "hook"
 
         agy_pid = common.find_agy_pid()
+        headless = common.is_headless(agy_pid)
         sock_path = common.socket_path()
         auto_start = os.environ.get("LLM_INTERCOM_AUTO_START", "1").strip().lower() not in (
             "0",
@@ -70,6 +72,7 @@ def main() -> int:
             "cwd": cwd,
             "delivery_tier": delivery_tier,
             "session_pid": agy_pid,
+            "meta": {"headless": headless or None},
         }
         if workspace_paths:
             reg_kwargs["workspace_paths"] = workspace_paths
@@ -134,6 +137,7 @@ def main() -> int:
         state = common.load_state(conv_id, artifact_dir)
         state["relay_spawned"] = relay_spawned
         state["stop_continuations"] = 0
+        state["headless"] = headless
         common.save_state(conv_id, state, artifact_dir)
 
         fence_part = f" fence={fence} token={token}" if fence and token else ""

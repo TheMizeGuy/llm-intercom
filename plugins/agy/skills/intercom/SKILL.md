@@ -29,7 +29,7 @@ Confirm the workspace and harness before sending.
 
 - Send a short update with `intercom_send_message(from_session="<session>", to="<peer>", message="<update>")`.
   The default priority is `next`. Choose `now` for an urgent correction or
-  `later` to wait for a turn boundary.
+  `later` to wait for the end of the turn, for up to five minutes.
 - Set `no_wake=True` to avoid waking an idle recipient or `notify_when_idle=True`
   for a notice when a busy recipient becomes idle.
 - Use `intercom_ask(from_session="<session>", to="<peer>", message="<question>", timeout_seconds=120)`

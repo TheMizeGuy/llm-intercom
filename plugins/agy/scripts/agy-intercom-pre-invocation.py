@@ -37,7 +37,8 @@ def main() -> int:
             return 0
 
         conv_id = str(payload.get("conversationId") or "").strip()
-        if not conv_id or not common.is_root_conversation(conv_id):
+        if not conv_id or not common.is_root_conversation(conv_id, payload):
+            common.latch_root_fence(payload)
             common.emit_json({})
             return 0
 
@@ -89,18 +90,25 @@ def main() -> int:
             if not payload.get("cwd") and not workspace_paths:
                 cwd = sess.get("cwd") or cwd
 
-            # A detached relay needs a fresh ownership proof from this hook before reparenting.
+            # A detached relay needs a fresh ownership proof from this hook before reparenting, and a
+            # conversation reopened in another process belongs to that process.
+            agy_pid = common.find_agy_pid()
             if (
                 start_relay or not sess or not proto.is_pid_alive(sess.get("pid"))
+                or (sess["pid"] != agy_pid and not sess.get("connected"))  # a live relay keeps its row
                 or proto.normalize_path(cwd) != sess.get("cwd")
                 or any(proto.normalize_path(p) not in sess.get("workspace_paths", []) for p in workspace_paths)
             ):
-                agy_pid = common.find_agy_pid()
+                headless = common.is_headless(agy_pid)
                 reg = cli.register(
                     session_id=conv_id, harness="agy", cwd=cwd, status="busy",
                     delivery_tier="push" if relay_running else "hook",
                     session_pid=agy_pid, workspace_paths=workspace_paths, model=model_name,
+                    meta={"headless": headless or None},
                 )
+                if state["headless"] != headless:
+                    state["headless"] = headless
+                    state_dirty = True
                 if start_relay:
                     reg_token = reg["session"].get("session_token") or ""
                     relay_running = common.ensure_wake_relay_running(
@@ -131,6 +139,12 @@ def main() -> int:
 
         else:
             common.latch_workspace_fence(cli, conv_id, payload)
+            try:
+                # A long turn is not an idle hour.
+                cli.presence(conv_id, status="busy")
+            except intercom_client.IntercomClientError as exc:
+                if exc.code != "E_SESSION_NOT_FOUND":
+                    raise
 
         priorities = ("now", "next", "later") if invocation_num == 0 else ("now", "next")
         if common.emit_claim(cli, conv_id, "agy-pre-invocation", priorities, True, wake_only=peer_wake):

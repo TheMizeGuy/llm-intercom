@@ -8,7 +8,6 @@ export const MAX_LINE_BYTES = 1024 * 1024 + 1024
 
 export type MessagePriority = 'now' | 'next' | 'later'
 export type InboundPolicy = 'allow' | 'hold' | 'refuse'
-export type DeliveryAction = 'claim_and_submit' | 'abort_and_submit' | 'defer_to_post_tool' | 'defer_to_turn_end'
 
 export type IntercomSessionSummary = {
   session_id?: string
@@ -25,6 +24,7 @@ export type IntercomSessionSummary = {
   inbound_policy?: string
   privacy_fence?: string | null
   session_token?: string | null
+  meta?: { title?: unknown }
 }
 
 export type IntercomMessageSummary = {
@@ -35,6 +35,7 @@ export type IntercomMessageSummary = {
   priority?: string
   state?: string
   no_wake?: boolean
+  expects_reply?: boolean
   summary?: string
   text?: string
 }
@@ -260,7 +261,7 @@ export function parseBridgeFrame(line: string): BridgeFrame | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// Inbound delivery priority routing
+// Inbound priority and wake text
 
 export function normalizePriority(raw: unknown): MessagePriority {
   if (raw === 'now' || raw === 'next' || raw === 'later') {
@@ -276,24 +277,35 @@ export function normalizeInboundPolicy(raw: unknown): InboundPolicy | undefined 
   return undefined
 }
 
+const HARNESS_LABELS: Readonly<Record<string, string>> = {
+  claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', pi: 'Pi', cli: 'CLI',
+}
+
 /**
- * Decides how an inbound `deliver` event is handled based on session busyness and priority:
- * - idle -> claim immediately and wake via $.prompt.submit
- * - busy + now -> claim, abort running turn, and submit immediately
- * - busy + next -> leave for PostToolUse drain_next.py (and turn.complete fallback)
- * - busy + later -> defer until turn.complete
+ * The one line that wakes the session. The UserPromptSubmit hook knows it by its
+ * first words and claims the mail; nothing a peer wrote may appear in it.
  */
-export function decideDeliveryAction(isBusy: boolean, priority: MessagePriority): DeliveryAction {
-  if (!isBusy) {
-    return 'claim_and_submit'
+export function formatWake(count: number, harness?: unknown, ref?: unknown, expectsReply?: unknown): string {
+  if (count !== 1 || typeof ref !== 'string' || !/^[0-9a-f]{6}$/.test(ref)) {
+    return count === 1 ? 'Intercom wake: 1 message is waiting.' : `Intercom wake: ${count} messages are waiting.`
   }
-  if (priority === 'now') {
-    return 'abort_and_submit'
-  }
-  if (priority === 'later') {
-    return 'defer_to_turn_end'
-  }
-  return 'defer_to_post_tool'
+  const label = HARNESS_LABELS[String(harness)] ?? 'Intercom'
+  return `Intercom wake: message from ${label} [${ref}]${expectsReply === true ? ', reply requested' : ''}.`
+}
+
+/** Second line of a wake that stopped a turn. Two lines are never blocked, so the work goes on if the mail is gone. */
+export const STOPPED_TURN_NOTE =
+  'A running turn was stopped for this. If no message is attached and no newer prompt has run since, continue the work that was stopped.'
+
+export type WaitingMail = { firstId: string; wake: string }
+
+/** Reads a `peek_inbox` result asked for with wake_only and wake_source; undefined when nothing waits. */
+export function parseWaitingMail(result: Record<string, unknown> | undefined): WaitingMail | undefined {
+  const messages = Array.isArray(result?.messages) ? result.messages : []
+  const first: unknown = messages[0]
+  if (!isRecord(first) || typeof first.message_id !== 'string') return undefined
+  const source = isRecord(result?.wake_source) ? result.wake_source : {}
+  return { firstId: first.message_id, wake: formatWake(messages.length, source.harness, source.ref, source.expects_reply) }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,31 +460,6 @@ export function sessionRef(sessionId: string): string {
 // ---------------------------------------------------------------------------
 // Formatting helpers
 
-function sanitizeAttr(value: string, maxLen = 128): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/[\r\n]+/g, ' ')
-    .slice(0, maxLen)
-}
-
-export function extractClaimedIds(result: Record<string, unknown>, fallbackId?: string): string[] {
-  const ids: string[] = []
-  if (Array.isArray(result.messages)) {
-    for (const item of result.messages) {
-      if (isRecord(item) && typeof item.message_id === 'string' && item.message_id !== '') {
-        ids.push(item.message_id)
-      }
-    }
-  }
-  if (ids.length === 0 && fallbackId && fallbackId !== '') {
-    ids.push(fallbackId)
-  }
-  return ids
-}
-
 export function formatSessionBanner(
   sessionId: string,
   ref?: string,
@@ -485,19 +472,6 @@ export function formatSessionBanner(
     return `${base} fence=${privacyFence} token=${sessionToken}`
   }
   return base
-}
-
-export function formatIdleNotice(frame: BridgePeerIdleNoticeFrame): string {
-  const sid = frame.target_session
-  const ref = sessionRef(sid)
-  const label = sanitizeAttr(frame.target_name && frame.target_name !== '' ? frame.target_name : sid.slice(0, 12), 80)
-  const harness = sanitizeAttr(frame.target_harness && frame.target_harness !== '' ? frame.target_harness : 'peer', 16)
-  const origAttr = frame.orig_msg_id ? ` orig-msg-id="${sanitizeAttr(frame.orig_msg_id, 64)}"` : ''
-  return (
-    `<peer-idle-notice peer="${label} [${ref}]" harness="${harness}" session="${sanitizeAttr(sid, 80)}"${origAttr}>` +
-    `Peer ${label} [${ref}] (${harness}) is now idle.` +
-    `</peer-idle-notice>`
-  )
 }
 
 export type StatusView = {
@@ -537,10 +511,13 @@ export function formatPeerLine(p: IntercomSessionSummary): string {
   const ref = p.ref && p.ref !== '' ? p.ref : sid ? sessionRef(sid) : '------'
   const harness = p.harness || 'other'
   const status = p.status_detail ? `${p.status || 'idle'}:${p.status_detail}` : (p.status || 'idle')
-  const parts = [`- ${name} [${ref}]`, `harness=${harness}`, `status=${status}`]
+  const parts = [`- ${name} [${ref}]`]
+  const title = typeof p.meta?.title === 'string' ? plainLine(p.meta.title) : ''
+  if (title !== '' && title !== name) parts.push(`title=${title}`)
+  parts.push(`harness=${harness}`, `status=${status}`)
   if (p.model) parts.push(`model=${p.model}`)
   const loc = peerLocation(p)
-  if (loc) parts.push(`loc=${loc}`)
+  if (loc && loc !== name) parts.push(`loc=${loc}`)
   return parts.join(' | ')
 }
 
@@ -580,6 +557,10 @@ export function formatToolResult(op: string, ok: boolean, result?: Record<string
     return result.formatted_block
   }
   return JSON.stringify(result)
+}
+
+function plainLine(text: string): string {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim().slice(0, 60)
 }
 
 function peerLocation(p: IntercomSessionSummary): string {

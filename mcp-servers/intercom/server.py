@@ -11,12 +11,16 @@ Requires Python 3.10 or newer on macOS or Linux.
 """
 from __future__ import annotations
 
+import hashlib  # noqa: F401  protocol.py imports these where it uses them. This process outlives
+import html  # noqa: F401     interpreter upgrades, so it loads them now, as broker.py does.
 import json
 import math
 import os
 import secrets
 import select
 import signal
+import struct  # noqa: F401
+import subprocess  # noqa: F401
 import sys
 import threading
 import time
@@ -46,11 +50,12 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 
-SESSION_ENV_VARS = (
-    "LLM_INTERCOM_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "CODEX_THREAD_ID",
-)
+# A harness's own variable is inherited by whatever its shell starts, so it names only that harness.
+SESSION_ENV_VARS = {
+    "LLM_INTERCOM_SESSION_ID": None,
+    "ANTIGRAVITY_CONVERSATION_ID": "agy",
+    "CODEX_THREAD_ID": "codex",
+}
 
 PEER_HARNESS_FILTERS = ("claude", "codex", "agy")
 INBOX_ACTIONS = ("claim", "peek", "cancel")
@@ -63,6 +68,7 @@ MAX_INBOX_WAIT_S = 60.0
 INBOX_POLL_INTERVAL_S = 0.25
 # Leave half the shared broker PID refill for foreground requests.
 INBOX_POLL_SPACING_S = 2.0 / proto.RATE_LIMIT_PER_SEC
+MAX_DISCONNECTED_LISTED = 20
 MAX_ACTIVE_TOOLS = 64
 MAX_WAITING_TOOLS = MAX_ACTIVE_TOOLS // 2
 
@@ -84,6 +90,11 @@ _SESSION_TOKEN_PROP: Dict[str, Any] = {
     ),
 }
 
+_CWD_PROP: Dict[str, Any] = {
+    "type": "string",
+    "description": "Your working directory, used only when you have no session.",
+}
+
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "intercom_list_peers",
@@ -100,10 +111,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Your session ID from the `[intercom] session=<id>` context banner.",
                 },
                 "session_token": _SESSION_TOKEN_PROP,
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory fallback used for unfenced session resolution.",
-                },
+                "cwd": _CWD_PROP,
                 "repo_only": {
                     "type": "boolean",
                     "description": "If true, only list peers in the same git repository.",
@@ -149,10 +157,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Your session ID from the `[intercom] session=<id>` context banner.",
                 },
                 "session_token": _SESSION_TOKEN_PROP,
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory fallback used for unfenced session resolution.",
-                },
+                "cwd": _CWD_PROP,
                 "summary": {
                     "type": "string",
                     "description": "Short one-line summary of the message.",
@@ -160,7 +165,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "priority": {
                     "type": "string",
                     "enum": ["now", "next", "later"],
-                    "description": "Delivery urgency: `now` (interrupt if supported), `next` (default), or `later` (when idle).",
+                    "description": "Delivery urgency: `now` (interrupt if supported), `next` (default), or `later` (when the peer's turn ends, or after 5 minutes).",
                     "default": "next",
                 },
                 "notify_when_idle": {
@@ -170,12 +175,15 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "no_wake": {
                     "type": "boolean",
-                    "description": "Queue the message without waking an idle peer.",
+                    "description": (
+                        "Do not wake an idle peer. It reads this once it works again (Claude Code after a tool call, "
+                        "the others from their next prompt), which can be hours."
+                    ),
                     "default": False,
                 },
                 "reply_to": {
                     "type": "string",
-                    "description": "Message ID of an open `intercom_ask` that this message replies to.",
+                    "description": "ID of the message this answers; required when it asked for a reply.",
                 },
                 "supersedes": {
                     "type": "string",
@@ -187,7 +195,10 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "session_name": {
                     "type": "string",
-                    "description": "Query string when `to=\"@find\"`, or exact target title assertion when sending.",
+                    "description": (
+                        "What to look for when `to=\"@find\"` (name, title or ref); otherwise the exact name "
+                        "the target must have."
+                    ),
                 },
             },
             "required": ["to"],
@@ -197,6 +208,9 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "intercom_ask",
         "description": (
             "Send a question to a peer session and block until it replies or the timeout expires. "
+            "A peer inside a long tool call reads it only when that call ends, often minutes, and Claude Code "
+            "moves this call to the background after 120 s. When you can go on without the answer, use "
+            "`intercom_send_message` instead. "
             "Returns the peer's reply wrapped in `<cross-session-message ... untrusted=\"true\">`. "
             "Always pass `from_session` from your `[intercom] session=<id>` banner."
         ),
@@ -220,10 +234,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Your session ID from the `[intercom] session=<id>` context banner.",
                 },
                 "session_token": _SESSION_TOKEN_PROP,
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory fallback used for unfenced session resolution.",
-                },
+                "cwd": _CWD_PROP,
                 "timeout_seconds": {
                     "type": "number",
                     "minimum": 5,
@@ -261,10 +272,6 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Your session ID from the `[intercom] session=<id>` context banner.",
                 },
                 "session_token": _SESSION_TOKEN_PROP,
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory fallback used for unambiguous unfenced session resolution.",
-                },
                 "action": {
                     "type": "string",
                     "enum": list(INBOX_ACTIONS),
@@ -314,10 +321,6 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Your session ID from the `[intercom] session=<id>` context banner.",
                 },
                 "session_token": _SESSION_TOKEN_PROP,
-                "cwd": {
-                    "type": "string",
-                    "description": "Working directory fallback used for unambiguous unfenced session resolution.",
-                },
                 "name": {
                     "type": "string",
                     "description": "Display alias for this session.",
@@ -357,6 +360,15 @@ def tool_err(text: str) -> Dict[str, Any]:
 
 class ToolValidationError(Exception):
     pass
+
+
+def _is_claim(tool_name: str, args: Mapping[str, Any]) -> bool:
+    return tool_name == "intercom_check_inbox" and str(args.get("action") or "claim").strip().lower() == "claim"
+
+
+def _is_unfenced(peer: Mapping[str, Any]) -> bool:
+    fence = peer.get("privacy_fence") or proto.classify_privacy_fence(str(peer.get("cwd") or ""))
+    return proto.can_communicate_fence(None, fence)
 
 
 class ResolvedIdentity:
@@ -447,15 +459,20 @@ def _format_client_error(exc: iclient.IntercomClientError | iclient.BrokerUnavai
 def _outbound_error(
     exc: iclient.IntercomClientError | iclient.BrokerUnavailableError,
     ident: ResolvedIdentity,
-    message_id: Optional[str],
+    message_id: str,
 ) -> Dict[str, Any]:
     text = _format_client_error(exc)
     if ident.ephemeral:
         text += f"\nfrom_session={ident.session_id} (ephemeral sender). Reuse this from_session on follow-up calls."
-        if message_id and (isinstance(exc, iclient.BrokerUnavailableError) or exc.payload.get("retryable")):
-            text += " For a retry, keep the original message_id and request unchanged."
-        elif isinstance(exc, iclient.BrokerUnavailableError):
-            text += " Delivery is uncertain without a message_id. Check before resending."
+    unavailable = isinstance(exc, iclient.BrokerUnavailableError)
+    if unavailable and isinstance(exc.__cause__, (ConnectionRefusedError, FileNotFoundError)):
+        text += "\nNothing was sent."
+    elif unavailable or exc.code == "E_INTERNAL":
+        text += f"\nIt may have been delivered. To retry, resend it unchanged with message_id={message_id}."
+    elif exc.code == "E_RATE_LIMITED":
+        text += "\nThis call did nothing. Try again in a few seconds."
+    elif exc.code in ("E_BROKER_SHUTDOWN", "E_ASK_BUSY", "E_ASK_TIMEOUT") and exc.payload.get("retryable"):
+        text += f"\nTo go on waiting, repeat the question unchanged with message_id={message_id}."
     return tool_err(text)
 
 
@@ -548,14 +565,15 @@ class IntercomMCPServer:
         # A harness-bound identity takes precedence over tool arguments.
         env_sid: Optional[str] = None
         env_source: Optional[str] = None
-        for env_key in SESSION_ENV_VARS:
+        env_harness = self._env_harness()
+        for env_key, owner in SESSION_ENV_VARS.items():
             env_val = (self._environ.get(env_key) or "").strip()
-            if env_val:
+            if env_val and (not owner or not env_harness or owner == env_harness):
                 env_sid = env_val
                 env_source = f"env:{env_key}"
                 break
 
-        if env_sid:
+        def from_environment() -> ResolvedIdentity:
             if explicit and explicit != env_sid:
                 raise ToolValidationError(
                     f"from_session mismatch with bound session environment "
@@ -569,8 +587,10 @@ class IntercomMCPServer:
                 session_token=session_token,
             )
 
+        if env_source == "env:LLM_INTERCOM_SESSION_ID":
+            return from_environment()
+
         # A unique ancestor can identify a session even after context compaction.
-        env_harness = self._env_harness()
         resolve_payload: Dict[str, Any] = {}
         if env_harness:
             resolve_payload["harness"] = env_harness
@@ -627,6 +647,16 @@ class IntercomMCPServer:
                 session_token=str(rc_tok) if rc_tok else None,
             )
 
+        if rc_resp.get("unverified") and not explicit:
+            raise ToolValidationError(
+                "[E_CALLER_UNVERIFIED] Your process could not be checked just now (this machine is busy). "
+                "Nothing was done. Try again in a few seconds."
+            )
+        # A harness variable names whichever session exported it, which may be an outer one, so it
+        # counts only when the process tree names no session at all.
+        if env_sid and not rc_resp.get("ambiguous"):
+            return from_environment()
+
         if explicit:
             return ResolvedIdentity(
                 session_id=explicit,
@@ -636,74 +666,14 @@ class IntercomMCPServer:
                 session_token=session_token,
             )
 
-        # Directory lookups cannot establish ownership of a fenced session.
-        caller_fence = proto.classify_privacy_fence(norm_cwd)
-        matches: List[Dict[str, Any]] = []
-        if caller_fence is None:
-            lookup_kwargs: Dict[str, Any] = {
-                "include_disconnected": False,
-                "cwd": norm_cwd,
-            }
-            if env_harness:
-                lookup_kwargs["harness"] = env_harness
-
-            resp = client.list_peers(**lookup_kwargs)
-            peers = resp.get("peers") or []
-
-            for p in peers:
-                if not isinstance(p, dict):
-                    continue
-                if p.get("status") == "disconnected" or (p.get("meta") or {}).get("ephemeral_mcp"):
-                    continue
-                peer_cwd = proto.normalize_path(str(p.get("cwd") or ""))
-                if peer_cwd != norm_cwd:
-                    continue
-                peer_fence = p.get("privacy_fence")
-                if peer_fence is None and peer_cwd:
-                    peer_fence = proto.classify_privacy_fence(peer_cwd)
-                if not proto.can_communicate_fence(None, peer_fence):
-                    continue
-                if env_harness and str(p.get("harness") or "").lower() != env_harness:
-                    continue
-                matches.append(p)
-
-        if rc_resp.get("ambiguous") and (matches or not allow_anonymous):
+        if rc_resp.get("ambiguous") and not allow_anonymous:
             raise ToolValidationError(
                 f"Ambiguous caller identity for `{tool_name}` on a shared host. "
                 "Pass `from_session` from your `[intercom]` session banner."
             )
 
-        if len(matches) == 1:
-            matched = matches[0]
-            return ResolvedIdentity(
-                session_id=str(matched["session_id"]),
-                source="cwd_unique",
-                cwd=norm_cwd,
-                explicit_cwd=explicit_cwd,
-                harness=str(matched.get("harness") or "") or None,
-                session_token=session_token,
-            )
-
-        if len(matches) > 1:
-            candidate_lines: List[str] = []
-            for m in matches:
-                sid = str(m.get("session_id") or "")
-                ref = proto.sanitize_attr(m.get("ref") or proto.session_ref(sid), 12)
-                candidate_name = str(m.get("name") or f"session-{ref}")
-                name = proto.sanitize_attr("".join(c if c.isprintable() else " " for c in candidate_name), 80)
-                harness = proto.sanitize_attr(m.get("harness") or "other", 16)
-                status = proto.sanitize_attr(m.get("status") or "idle", 24)
-                candidate_lines.append(f"- {name} [{ref}] ({harness}, {status})")
-            raise ToolValidationError(
-                f"Ambiguous caller identity for `{tool_name}`: {len(matches)} active sessions "
-                f"share cwd `{norm_cwd}`.\n"
-                "Re-call with `from_session` set to your own session ID from your "
-                "`[intercom] session=<id> ref=<6hex>` banner.\n"
-                "Active candidates in this directory:\n"
-                + "\n".join(candidate_lines)
-            )
-
-        # 0 active sessions match `cwd` (or `cwd` is privacy-fenced)
+        # Nothing identifies the caller. A shared directory is no proof, so never adopt a session by cwd.
+        caller_fence = proto.classify_privacy_fence(norm_cwd)
         if allow_ephemeral:
             if caller_fence is not None:
                 raise ToolValidationError(
@@ -751,10 +721,31 @@ class IntercomMCPServer:
             )
 
         raise ToolValidationError(
-            f"Cannot resolve caller session for `{tool_name}`: no active intercom session "
-            f"is registered in `{norm_cwd}`. Pass `from_session` explicitly using the "
+            f"Cannot resolve caller session for `{tool_name}`. Pass `from_session` explicitly using the "
             "session ID from your `[intercom] session=<id> ref=<6hex>` banner."
         )
+
+    def _refuse_subagent(self, tool_name: str, args: Mapping[str, Any], meta: Any) -> Optional[str]:
+        """A Codex or agy process serves a session and its subagents, so ancestry would hand them its mail."""
+        claims = _is_claim(tool_name, args)
+        if not claims and tool_name != "intercom_configure_session":
+            return None
+        meta = meta if isinstance(meta, dict) else {}
+        harness = self._env_harness()
+        caller, root, parent = (
+            meta.get(f"antigravity.google/{key}")
+            for key in ("conversation_id", "root_conversation_id", "parent_conversation_id")
+        )
+        if harness == "codex":
+            caller, root = meta.get("threadId"), meta.get("sessionId")
+        if parent or (caller and root and caller != root):
+            return "Only the main session can do this. A subagent can list peers, peek and send."
+        if (
+            claims and harness == "agy" and not (caller and root)
+            and not (args.get("from_session") or args.get("session_id"))
+        ):
+            return "Pass `from_session` from your `[intercom]` session banner to claim mail."
+        return None
 
     # ------------------------------------------------------------------
     # Tool implementations
@@ -801,21 +792,19 @@ class IntercomMCPServer:
             peers = [p for p in raw_peers if isinstance(p, dict)]
             # Anonymous viewers are always unfenced.
             if ident.session_id is None:
-                fenced_peers: List[Dict[str, Any]] = []
-                for p in peers:
-                    pf = p.get("privacy_fence")
-                    if pf is None and p.get("cwd"):
-                        pf = proto.classify_privacy_fence(str(p.get("cwd")))
-                    if proto.can_communicate_fence(None, pf):
-                        fenced_peers.append(p)
-                peers = fenced_peers
+                peers = [p for p in peers if _is_unfenced(p)]
             visible = [
                 p
                 for p in peers
                 if not ident.session_id or str(p.get("session_id") or "") != ident.session_id
             ]
-            block = proto.format_peer_list(visible, self_session_id=ident.session_id)
-            count = len(visible)
+            closed = [p for p in visible if p.get("status") == "disconnected"]
+            shown = [p for p in visible if p.get("status") != "disconnected"] + closed[:MAX_DISCONNECTED_LISTED]
+            block = proto.format_peer_list(shown, self_session_id=ident.session_id)
+            if len(shown) < len(visible):
+                block += (f"\n+{len(visible) - len(shown)} more disconnected sessions, older than these; "
+                          "filter with harness or repo_only.")
+            count = len(shown)
         else:
             block = str(
                 resp.get("formatted_block")
@@ -870,19 +859,28 @@ class IntercomMCPServer:
                 find_payload["session_token"] = ident.session_token
             if (ident.explicit_cwd or ident.session_id is None) and not cwd_is_fenced:
                 find_payload["cwd"] = ident.cwd
-            resp = client.call("find_peer", find_payload)
-            peer = resp.get("peer")
-            if not isinstance(peer, dict):
-                return tool_err(f"No peer found matching {session_name!r}.")
-            if ident.session_id is None:
-                pf = peer.get("privacy_fence")
-                if pf is None and peer.get("cwd"):
-                    pf = proto.classify_privacy_fence(str(peer.get("cwd")))
-                if not proto.can_communicate_fence(None, pf):
-                    return tool_err(
-                        "[E_PRIVACY_FENCE] Peer lookup is blocked across privacy fence boundaries."
-                    )
-            block = proto.format_peer_list([peer], self_session_id=None)
+            try:
+                found = [client.call("find_peer", find_payload)["peer"]]
+            except iclient.IntercomClientError as exc:
+                if exc.code != "E_TARGET_NOT_FOUND":
+                    raise
+                # The list also shows titles, which the broker does not match.
+                find_payload.pop("query")
+                wanted = session_name.casefold()
+                found = []
+                for p in client.list_peers(**find_payload).get("peers") or []:
+                    title = str((p.get("meta") or {}).get("title") or "")
+                    if p.get("session_id") != ident.session_id and wanted in (
+                        f"{title}\n{proto.sanitize_attr(title, 60)}".casefold()
+                    ):
+                        found.append(p)
+                if not found:
+                    raise
+            if ident.session_id is None and not all(map(_is_unfenced, found)):
+                return tool_err(
+                    "[E_PRIVACY_FENCE] Peer lookup is blocked across privacy fence boundaries."
+                )
+            block = proto.format_peer_list(found, self_session_id=None)
             return tool_ok(f"Peer lookup match (no message sent):\n{block}")
 
         message = _parse_optional_str(args, "message", strip=False)
@@ -900,7 +898,7 @@ class IntercomMCPServer:
         no_wake = _parse_bool(args, "no_wake", False)
         reply_to = _parse_optional_str(args, "reply_to")
         supersedes = _parse_optional_str(args, "supersedes")
-        message_id = _parse_optional_str(args, "message_id")
+        message_id = _parse_optional_str(args, "message_id") or proto.new_id("msg_")
 
         client = self._make_client()
         ident = self.resolve_identity(
@@ -963,19 +961,16 @@ class IntercomMCPServer:
         delivery = str(resp.get("delivery") or resp.get("receipt_status") or resp.get("state") or "queued")
         state = str(resp.get("state") or delivery)
         demoted = resp.get("demoted")
-        replayed = bool(resp.get("replayed"))
 
         target_label = f"{to_name} [{to_ref}]" if to_ref else to_name
         lines = [
             f"Sent message {out_msg_id} to {target_label} ({to_harness})",
-            f"delivery={delivery} | state={state} | priority={priority}",
+            f"delivery={delivery} | state={state}",
+            *proto.describe_delivery(resp, priority, no_wake),
         ]
-        if replayed:
-            lines.append("note: idempotent replay of an earlier message with the same message_id.")
         if demoted:
-            lines.append(
-                f"demoted={demoted} (original ask was already expired, answered, or mismatched; delivered as regular message)"
-            )
+            lines.append(f"demoted={demoted}: no open question has that reply_to ID (its asker stopped waiting, it was "
+                         "already answered, or the ID is wrong); sent as an ordinary message.")
         if ident.ephemeral:
             from_ref = proto.session_ref(ident.session_id)
             lines.append(
@@ -985,7 +980,10 @@ class IntercomMCPServer:
         return tool_ok("\n".join(lines))
 
     def handle_ask(
-        self, args: Mapping[str, Any], cancel_event: threading.Event
+        self,
+        args: Mapping[str, Any],
+        cancel_event: threading.Event,
+        claim_guard: Optional[ExitStack] = None,
     ) -> Dict[str, Any]:
         to = _parse_optional_str(args, "to")
         if not to:
@@ -1003,7 +1001,7 @@ class IntercomMCPServer:
                 f"Invalid `priority` {priority!r}; expected one of: now, next, later."
             )
         summary = _parse_optional_str(args, "summary")
-        message_id = _parse_optional_str(args, "message_id")
+        message_id = _parse_optional_str(args, "message_id") or proto.new_id("msg_")
 
         client = self._make_client()
         ident = self.resolve_identity(
@@ -1015,9 +1013,7 @@ class IntercomMCPServer:
         assert ident.session_id is not None
 
         timeout_ms = int(round(timeout_s * 1000))
-        ask_extra: Dict[str, Any] = {}
-        if message_id:
-            ask_extra["message_id"] = message_id
+        ask_extra: Dict[str, Any] = {"message_id": message_id}
         if ident.session_token:
             ask_extra["session_token"] = ident.session_token
         if cancel_event.is_set():
@@ -1040,6 +1036,13 @@ class IntercomMCPServer:
         ask_id = str(resp.get("ask_message_id") or resp.get("message_id") or "")
 
         if isinstance(reply_obj, dict):
+            if claim_guard is not None and resp.get("sole_waiter"):
+                # The broker counts the answer as read, but the harness may have dropped this call.
+                claim_guard.callback(
+                    client.rollback_claim, ident.session_id, [reply_obj["message_id"]],
+                    expected_claimer="ask-rpc", detail="MCP ask response was not delivered",
+                    session_token=ident.session_token,
+                )
             msg_dict = dict(reply_obj)
             if "text" not in msg_dict and "message" in msg_dict:
                 msg_dict["text"] = msg_dict["message"]
@@ -1349,12 +1352,13 @@ class IntercomMCPServer:
         handlers = {
             "intercom_list_peers": self.handle_list_peers,
             "intercom_send_message": self.handle_send_message,
-            "intercom_ask": self.handle_ask,
             "intercom_configure_session": self.handle_configure_session,
         }
         try:
             if name == "intercom_check_inbox":
                 return self.handle_check_inbox(args, evt, claim_guard)
+            if name == "intercom_ask":
+                return self.handle_ask(args, evt, claim_guard)
             return handlers[name](args, evt)
         except ToolValidationError as exc:
             return tool_err(str(exc))
@@ -1469,9 +1473,7 @@ class IntercomMCPServer:
         def launch_tool_call(req_id: Any, tool_name: str, tool_args: Dict[str, Any]) -> None:
             cancel_evt = threading.Event()
             is_wait = tool_name == "intercom_ask" or (
-                tool_name == "intercom_check_inbox"
-                and str(tool_args.get("action") or "claim").strip().lower() == "claim"
-                and bool(tool_args.get("wait_seconds"))
+                _is_claim(tool_name, tool_args) and bool(tool_args.get("wait_seconds"))
             )
 
             def _worker() -> None:
@@ -1624,6 +1626,10 @@ class IntercomMCPServer:
                     tool_args = dict(raw_args)
                 else:
                     write_error(req_id, -32602, "Invalid params: arguments must be an object")
+                    return
+                refusal = self._refuse_subagent(tool_name, tool_args, params.get("_meta"))
+                if refusal:
+                    write_json({"jsonrpc": "2.0", "id": req_id, "result": tool_err(refusal)})
                     return
                 launch_tool_call(req_id, tool_name, tool_args)
                 return

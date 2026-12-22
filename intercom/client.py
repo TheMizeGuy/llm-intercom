@@ -6,16 +6,17 @@ import errno
 import fcntl
 import os
 import socket
-import subprocess
 import sys
-import threading
 import time
-from typing import Any, Dict, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
 
 if __package__:
     from . import protocol as proto
 else:
     import protocol as proto
+
+if TYPE_CHECKING:
+    import threading
 
 _CANCEL_POLL_SECONDS = 0.15
 
@@ -119,6 +120,8 @@ def ensure_broker_running(
             if time.monotonic() >= deadline:
                 return False
             broker_script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "broker.py")
+            import subprocess
+
             log_path = os.path.join(state_dir, "broker.log")
             log_fd = os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             with os.fdopen(log_fd, "ab") as log:
@@ -154,6 +157,7 @@ class IntercomClient:
         timeout: float = 5.0,
         auto_start: bool = True,
         via_mcp: bool = False,
+        via_cli: bool = False,
     ) -> None:
         self.socket_path = os.path.abspath(os.path.expanduser(socket_path))
         self.timeout = timeout
@@ -161,6 +165,7 @@ class IntercomClient:
             "1", "true", "yes"
         )
         self.via_mcp = via_mcp
+        self.via_cli = via_cli
 
     def call(
         self,
@@ -176,6 +181,12 @@ class IntercomClient:
         body = dict(payload or {}, id=req_id, op=op)
         if self.via_mcp:
             body["via_mcp"] = True
+        if self.via_cli:
+            body["via_cli"] = True
+            try:
+                body["shell_cwd"] = os.getcwd()
+            except OSError:
+                pass
         try:
             frame = proto.encode_ndjson(body)
         except proto.FrameTooLargeError as exc:

@@ -55,4 +55,6 @@ timeout = 5
 3. With a test session, run `intercom send --to REF "Test delivery"` using that session's reference. Submit a prompt in the receiving session if it is idle.
 4. Look for a short sender and message preview. The hook returns this as `systemMessage`, which Codex can display as a [warning](https://learn.chatgpt.com/docs/hooks#common-output-fields). The model receives the message separately as untrusted input. To inspect up to ten delivered messages without claiming unread mail, ask Codex to run `intercom inbox --recent` inside the receiving session.
 
+Messages go to the main session. Subagents and `/review` runs never take them. If a wake arrives after its mail was already read, the hook blocks it before the model runs.
+
 Idle notifications require a Codex build that supports `codex queue --thread`. Check `codex queue --help`. To use hook delivery alone, set `LLM_INTERCOM_CODEX_BIN=none` in the environment that starts the broker. Keep sensitive data out of messages because previews can appear in the terminal and [large hook output](https://learn.chatgpt.com/docs/hooks#large-hook-output) can be saved to disk.

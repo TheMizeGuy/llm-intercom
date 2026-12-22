@@ -1,12 +1,11 @@
 {
-  "description": "Start the LLM Intercom bridge and deliver pending messages after tool use.",
+  "description": "Start the LLM Intercom bridge. Command hooks hand peer mail to the main session after a tool call or when a wake line starts a turn, and keep subagents from claiming it.",
   "modules": [
     "./register.ts"
   ],
   "hooks": {
-    "PostToolUse": [
+    "UserPromptSubmit": [
       {
-        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
@@ -15,7 +14,40 @@
               "-B",
               "${CLAUDE_PLUGIN_ROOT}/hooks/cli/drain_next.py"
             ],
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_llm-intercom_intercom__intercom_check_inbox",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": [
+              "-B",
+              "${CLAUDE_PLUGIN_ROOT}/hooks/cli/guard_inbox.py"
+            ],
             "timeout": 5,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/cli/drain_next.sh"
+            ],
+            "timeout": 20,
             "onFailure": "continue"
           }
         ]

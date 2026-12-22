@@ -46,7 +46,6 @@ _BADGE_TRIGGER_EVENTS = frozenset(
         "message_control",
         "session_joined",
         "session_left",
-        "presence_update",
     }
 )
 _BADGE_TRIGGER_OPS = frozenset(
@@ -99,6 +98,8 @@ class ClaudeIntercomBridge:
         self._name: Optional[str] = name
         self._model: Optional[str] = model
         self._permission_mode: Optional[str] = permission_mode
+        self._title = ""
+        self._fenced = proto.may_be_fenced(self.cwd)
 
         self.endpoint_epoch: Optional[str] = None
         self.session_token: Optional[str] = (
@@ -167,6 +168,42 @@ class ClaudeIntercomBridge:
             except OSError:
                 pass
 
+    def _read_title(self) -> Optional[str]:
+        """This session's title, "" when peers may not see it, None when it cannot be read."""
+        if self._fenced:
+            return ""
+        root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        try:
+            # Claude Code does not document this file, so nothing here may depend on it.
+            with open(os.path.join(root, "sessions", f"{self.parent_pid}.json"), encoding="utf-8") as f:
+                data = json.load(f)
+            if data["sessionId"] != self.session_id:
+                return None
+            title = " ".join(data["name"].split())
+            fenced = proto.fenced_names()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        # Titles are written from the conversation, which may be about a fenced project.
+        letters = proto.letters(title)
+        if any(name in letters for name in fenced):
+            return ""
+        return title[:120]
+
+    def _push_title(self) -> None:
+        title = self._read_title()
+        if title is None or title == self._title:
+            return
+        payload: Dict[str, Any] = {"session_id": self.session_id, "meta": {"title": title}}
+        if self.session_token:
+            payload["session_token"] = self.session_token
+        try:
+            intercom_client.IntercomClient(
+                socket_path=self.socket_path, timeout=2.0, auto_start=False
+            ).call("presence", payload, cancel_event=self._stop_event)
+            self._title = title
+        except Exception as exc:
+            self._log(f"title update failed: {exc}")
+
     def _request_badge_refresh(self, force: bool = False) -> None:
         if force:
             with self._badge_lock:
@@ -194,6 +231,8 @@ class ClaudeIntercomBridge:
                 "list_peers", lp_payload, timeout=2.0, cancel_event=self._stop_event
             )
             peers = peers_resp.get("peers") or []
+            if any(p.get("session_id") == self.session_id and p.get("privacy_fence") for p in peers):
+                self._fenced = True
             peer_count = sum(
                 1
                 for p in peers
@@ -228,6 +267,7 @@ class ClaudeIntercomBridge:
             self.emit({"event": "badge", "peers": peer_count, "unread": unread_count})
 
     def _subscribe_payload(self) -> Dict[str, Any]:
+        title = self._read_title()
         with self._state_lock:
             payload: Dict[str, Any] = {
                 "id": proto.new_id("sub_"),
@@ -250,6 +290,9 @@ class ClaudeIntercomBridge:
                 payload["permission_mode"] = self._permission_mode
             if self.session_token:
                 payload["session_token"] = self.session_token
+            if title is not None:
+                self._title = title
+                payload["meta"] = {"title": title}
         return payload
 
     def _connect_and_subscribe(self) -> socket.socket:
@@ -601,6 +644,8 @@ class ClaudeIntercomBridge:
                         if tok:
                             pres_payload["session_token"] = tok
                         cli.call("presence", pres_payload, cancel_event=self._stop_event)
+                        # A turn starts right after the prompt hook claimed mail in its own process.
+                        self._request_badge_refresh()
                 elif kind == "human_turn":
                     ht_payload: Dict[str, Any] = {"session_id": self.session_id}
                     tok = item.get("session_token") or self.session_token
@@ -681,6 +726,7 @@ class ClaudeIntercomBridge:
                 if dirty and (now - last_badge_ts) < _BADGE_MIN_GAP_S:
                     self._stop_event.wait(_BADGE_MIN_GAP_S - (now - last_badge_ts))
                 self._refresh_badge()
+                self._push_title()
                 last_badge_ts = time.monotonic()
 
             # Wait up to 1.0s (for parent-PID monitoring) or wake immediately on badge/stop.

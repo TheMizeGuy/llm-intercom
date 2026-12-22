@@ -1,10 +1,11 @@
 """Cross-session isolation checks using only temporary broker state."""
 from __future__ import annotations
 
+import os
 import subprocess
 import unittest
 
-from test_adversarial import INTERCOM_DIR, IsolatedBroker, _broker_python, iclient
+from test_adversarial import INTERCOM_DIR, IsolatedBroker, _broker_python, iclient, proto
 
 
 class SessionBoundaryTests(unittest.TestCase):
@@ -46,6 +47,21 @@ for sid in ("active-hook", "disconnected-hook"):
                 with self.assertRaises(iclient.IntercomClientError) as err:
                     self.cli.peek_inbox(sid, session_token=previous[sid])
                 self.assertEqual(err.exception.code, "E_PRIVACY_FENCE")
+
+    def test_session_in_a_fenced_scratchpad_cannot_message_ordinary_sessions(self) -> None:
+        folder = os.path.join(self.env.tmpdir, ".claude", "projects", proto._project_slug(os.path.realpath(self.private)))
+        os.makedirs(folder)
+        with open(os.path.join(folder, "22222222-2222-4222-8222-222222222222.jsonl"), "w"):
+            pass
+        self.cli.register(session_id="public", harness="claude", cwd=self.env.unfenced_cwd)
+        child = self.cli.register(
+            session_id="child", harness="claude", cwd="/private/tmp/claude-1/s/694215130027/scratchpad"
+        )
+        self.assertEqual(child["session"]["privacy_fence"], self.env.fence_label(self.private))
+        with self.assertRaises(iclient.IntercomClientError) as err:
+            self.cli.send("child", "public", "private text", session_token=child["session_token"])
+        self.assertEqual(err.exception.code, "E_PRIVACY_FENCE")
+        self.assertEqual(self.cli.peek_inbox("public")["unread_count"], 0)
 
     def test_unregistered_mcp_binding_does_not_default_to_public_mail(self) -> None:
         self.cli.register(session_id="public", harness="agy", cwd=self.env.unfenced_cwd)

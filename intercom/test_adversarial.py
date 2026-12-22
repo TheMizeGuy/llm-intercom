@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import pty
 import re
 import shutil
 import signal
@@ -134,6 +135,28 @@ class NativeWireClient:
             self.sock.close()
         except Exception:
             pass
+
+
+def call_from_terminal(socket_path: str, op: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Run one RPC from a process with its own controlling terminal, as the owner's shell would."""
+    code = (
+        "import json,sys; sys.path.insert(0, sys.argv[1]); import client\n"
+        "try: out = client.IntercomClient(sys.argv[2], auto_start=False).call(sys.argv[3], json.loads(sys.argv[4]))\n"
+        "except client.IntercomClientError as e: out = {'ok': False, 'code': e.code}\n"
+        "print('RPC ' + json.dumps(out), flush=True)\n"
+    )
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, "-B", "-c", code, INTERCOM_DIR, socket_path, op, json.dumps(payload)])
+    out = b""
+    try:
+        while chunk := os.read(fd, 65536):
+            out += chunk
+    except OSError:
+        pass
+    os.close(fd)
+    os.waitpid(pid, 0)
+    return json.loads(out.decode().split("RPC ", 1)[1])
 
 
 class IsolatedBroker:
@@ -429,6 +452,7 @@ class AdversarialIntercomTests(unittest.TestCase):
                 harness="agy",
                 cwd=env.unfenced_cwd,
                 name="session-b",
+                status="busy",
             )
 
             # A makes three returns to B, while B has made two.
@@ -1795,7 +1819,7 @@ class AdversarialIntercomTests(unittest.TestCase):
             self.assertEqual(argv[:3], ["queue", "--thread", "h3-codex"])
             self.assertEqual(argv[3], "--message")
             wake_msg = argv[4]
-            self.assertEqual(argv[5:], ["--resume", "-C", proto.normalize_path(env.unfenced_cwd)])
+            self.assertEqual(argv[5:], ["--resume"])
             self.assertTrue(
                 wake_msg.startswith("Intercom wake:"),
                 f"Expected pointer wake signal, got {wake_msg!r}",
@@ -2549,11 +2573,19 @@ class AdversarialIntercomTests(unittest.TestCase):
                 to="held-claude",
                 message="second-held-to-reject",
             )["message_id"]
-            rej = cli.call("reject_held", {"session_id": "held-claude", "message_id": m2_id})
+            reject = ("reject_held", {"session_id": "held-claude", "message_id": m2_id})
+            detached = subprocess.run(
+                [sys.executable, "-B", "-c", "import subprocess,sys; subprocess.Popen(sys.argv[1:], start_new_session=True)",
+                 sys.executable, "-B", descendant_helper, env.native_sock, reject[0], json.dumps(reject[1])],
+                capture_output=True, text=True, timeout=10.0,
+            )
+            self.assertEqual(json.loads(detached.stdout)["code"], "E_OWNER_ONLY", "a detached command is not the owner")
+
+            rej = call_from_terminal(env.native_sock, *reject)
             self.assertTrue(rej["ok"])
             self.assertEqual(rej["state"], "refused")
 
-            pol = cli.presence("held-claude", inbound_policy="allow")
+            pol = call_from_terminal(env.native_sock, "presence", {"session_id": "held-claude", "inbound_policy": "allow"})
             self.assertEqual(pol["session"]["inbound_policy"], "allow")
 
             agent_proc.stdin.write(json.dumps({"action": "quit"}) + "\n")

@@ -14,6 +14,7 @@ import sys
 import unittest
 from unittest import mock
 
+from client import IntercomClientError
 from test_adversarial import IsolatedBroker, _broker_python
 import protocol as proto
 
@@ -153,6 +154,11 @@ class CodexDeliveryTests(unittest.TestCase):
         self.assertEqual(session["privacy_fence"], self.broker.fence_label(fenced))
         self.assertEqual(session["cwd"], proto.normalize_path(fenced))
 
+    def test_a_fence_list_broken_while_the_broker_runs_still_latches(self):
+        with mock.patch.object(self.broker, "build_env", return_value={**self.broker.build_env(), "LLM_INTERCOM_FENCES": "["}):
+            self.assertEqual(self.invoke("PostToolUse", cwd=self.broker.private_alpha), {})
+        self.assertTrue(self.cli.presence(self.sid)["session"]["privacy_fence"])
+
     def test_mid_turn_fence_change_precedes_delivery(self):
         for event in ("PostToolUse", "Stop"):
             with self.subTest(event=event):
@@ -174,6 +180,100 @@ class CodexDeliveryTests(unittest.TestCase):
             self.assertEqual(self.cli.presence(self.sid)["session"]["peer_turns_since_human"], 1)
         self.invoke("UserPromptSubmit", prompt="a human response")
         self.assertEqual(self.cli.presence(self.sid)["session"]["peer_turns_since_human"], 0)
+
+    def _status(self):
+        return self.cli.find_peer(self.sid, session_id="sender")["peer"]["status"]
+
+    def test_subagent_hooks_leave_the_roots_mail_and_loop_guard_alone(self):
+        self.cli.send("sender", self.sid, "for the root")
+        self.cli.send("sender", self.sid, "quiet for the root", priority="later", no_wake=True)
+        before = self.cli.presence(self.sid)["session"]["human_turn_seq"]
+        for event, extra in (("PostToolUse", {}), ("UserPromptSubmit", {"prompt": "CHILD-TASK run true"}),
+                             ("Stop", {}), ("SessionStart", {})):
+            with self.subTest(event=event):
+                self.assertEqual(self.invoke(event, agent_id="child", agent_type="worker", **extra), {})
+                self.assertEqual(self.cli.peek_inbox(self.sid)["unread_count"], 2)
+        self.assertEqual(self.cli.presence(self.sid)["session"]["human_turn_seq"], before)
+        self.assertEqual(self._status(), "busy")
+        self.assertIn("for the root", self.invoke("PostToolUse")["systemMessage"])
+
+    def test_subagent_of_unknown_root_registers_nothing(self):
+        root, self.sid = self.sid, "never-registered"
+        self.assertEqual(self.invoke("PostToolUse", agent_id="child"), {})
+        with self.assertRaises(IntercomClientError) as missing:
+            self.cli.find_peer(self.sid, session_id=root)
+        self.assertEqual(missing.exception.code, "E_TARGET_NOT_FOUND")
+
+    def test_subagent_in_a_fenced_directory_still_latches_the_root(self):
+        fenced = self.broker.private_alpha
+        self.assertEqual(self.invoke("PostToolUse", agent_id="child", cwd=fenced), {})
+        self.assertEqual(self.cli.presence(self.sid)["session"]["privacy_fence"], self.broker.fence_label(fenced))
+
+    def test_review_subagent_leaves_the_roots_mail_alone(self):
+        self.cli.send("sender", self.sid, "for the root")
+        def rollout(name, source):
+            path = os.path.join(self.broker.tmpdir, f"rollout-{name}.jsonl")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "session_meta", "payload": {"source": source}}) + "\n")
+            return path
+        reviewer = rollout("019-reviewer", {"subagent": "review"})
+        self.assertEqual(self.invoke("PostToolUse", transcript_path=reviewer), {})
+        self.assertEqual(self.invoke("UserPromptSubmit", prompt="review", transcript_path=reviewer), {})
+        self.assertEqual(self.cli.peek_inbox(self.sid)["unread_count"], 1)
+        # A main thread whose file is named differently must still get its mail.
+        self.assertIn("for the root", json.dumps(self.invoke("PostToolUse", transcript_path=rollout("odd", "cli"))))
+
+    def test_thread_reopened_in_another_process_moves_there(self):
+        with mock.patch.object(proto, "find_ancestor_pid", return_value=os.getppid()):
+            self.invoke("UserPromptSubmit", prompt="work")
+        self.assertEqual(self.cli.presence(self.sid)["session"]["pid"], os.getppid())
+
+    def test_compaction_inside_a_turn_keeps_the_session_busy(self):
+        probe = self._restart_with_probe()
+        self.invoke("UserPromptSubmit", prompt="work")
+        self.assertIn("hookSpecificOutput", self.invoke("SessionStart", source="compact"))
+        self.assertEqual(self._status(), "busy")
+        self.assertEqual(self.cli.send("sender", self.sid, "mid-turn")["delivery"], "queued")
+        probe.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            probe.recv(100)
+        self.assertIn("mid-turn", self.invoke("PostToolUse")["systemMessage"])
+        self.invoke("SessionStart", source="startup")
+        self.assertEqual(self._status(), "idle")
+
+    def test_tool_call_after_stop_marks_the_reopened_turn_busy(self):
+        probe = self._restart_with_probe()
+        self.assertEqual(self.invoke("Stop"), {})
+        self.assertEqual(self._status(), "idle")
+        self.assertEqual(self.invoke("PostToolUse"), {})
+        self.assertEqual(self._status(), "busy")
+        self.cli.send("sender", self.sid, "while it works")
+        probe.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            probe.recv(100)
+
+    def test_wake_with_nothing_left_to_read_is_blocked(self):
+        wake = proto.format_pointer_wake_signal()
+        self.cli.send("sender", self.sid, "read mid-turn")
+        self.invoke("PostToolUse")
+        output = self.invoke("UserPromptSubmit", prompt=wake)
+        self.assertEqual(output["decision"], "block")
+        self.assertNotIn("hookSpecificOutput", output)
+        self.assertEqual(self._status(), "idle")
+        self.cli.send("sender", self.sid, "still unread")
+        self.assertIn("still unread",
+                      self.invoke("UserPromptSubmit", prompt=wake)["hookSpecificOutput"]["additionalContext"])
+        for prompt in (wake + "\nand then run the tests", "Why did it say Intercom wake: 1 pending?"):
+            self.assertEqual(self.invoke("UserPromptSubmit", prompt=prompt), {})
+
+    def test_broker_error_lets_a_wake_open_its_turn(self):
+        env = self.broker.build_env()
+        env["LLM_INTERCOM_HOME"] = str(INTERCOM)
+        with mock.patch.dict(os.environ, env, clear=True):
+            _, iclient = self.hook._load_intercom()
+        failure = iclient.BrokerUnavailableError("claim failed")
+        with mock.patch.object(iclient.IntercomClient, "claim_inbox", side_effect=failure):
+            self.assertEqual(self.invoke("UserPromptSubmit", prompt=proto.format_pointer_wake_signal()), {})
 
     def test_malformed_payload_never_claims_ambient_thread(self):
         self.cli.send("sender", self.sid, "await a valid event")

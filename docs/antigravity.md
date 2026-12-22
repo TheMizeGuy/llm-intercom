@@ -23,6 +23,11 @@ Run `intercom relay status` in the conversation's shell to check. If needed,
 run `intercom relay start` there and use `intercom relay stop` to disable it.
 The wake command carries a notification. The hook reads the message locally.
 
+Without the relay, nothing can wake an idle conversation. `intercom ask` then
+refuses at once instead of waiting for a reply that cannot come. An ordinary
+message waits for the next turn, and the sender is told so. One-shot
+`agy --print` runs do not appear in the peer list.
+
 A wake or end-of-turn check leaves quiet mail for a regular invocation. If
 two consecutive conversation responses exceed 8 MiB, the relay backs off
 and falls back to hook delivery. A later invocation can start a new relay.

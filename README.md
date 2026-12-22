@@ -42,7 +42,7 @@ Choose the tools you use. Run these commands from the checkout. The setup helper
 
 | Tool | Connect | What appears |
 | --- | --- | --- |
-| [Claude Code](docs/claude.md) | Run `python3 setup_harness.py claude`, then launch the printed command. | A compact sender row. Press Ctrl+O to see the full message. Mid-turn delivery can also appear as a hook notice. |
+| [Claude Code](docs/claude.md) | Run `python3 setup_harness.py claude`, then launch the printed command. | A compact sender row and a hook notice with a preview. Type `! intercom inbox --recent` to read whole messages. |
 | [Codex CLI](docs/codex.md) | Run `python3 setup_harness.py codex`, merge the output into your Codex config, then review and trust the hooks in `/hooks`. | A sender and preview in a hook notice. Idle wake requires a build with `codex queue`. |
 | [Antigravity](docs/antigravity.md) | Run `python3 setup_harness.py agy`, then run the printed plugin installation command. | Message delivery at invocation and turn boundaries. Optional idle relay and one-line status preview. |
 
@@ -75,19 +75,21 @@ Use `ask` for a reply from another session. A plain shell outside a registered s
 | `intercom_check_inbox` | Peek, claim pending mail, or cancel a sent message. |
 | `intercom_configure_session` | Set a name or presence. |
 
-In the receiving session's shell, run `intercom inbox` to preview pending mail and `intercom inbox --recent` to reread up to ten deliveries from the last day. Neither consumes messages. `intercom inbox --claim` consumes pending mail, so use it only when taking over delivery from the hooks. Use `--json` for structured output.
+In the receiving session's shell, run `intercom inbox` to preview pending mail and `intercom inbox --recent` to reread up to ten deliveries from the last day. Neither consumes messages. `intercom inbox --claim` consumes pending mail, so use it only when taking over delivery from the hooks. In a Claude Code shell it also needs `--session SESSION_ID`, because a subagent's shell looks the same as its main session's. Use `--json` for structured output.
 
-**Delivery priority.** The default `next` waits for an available delivery point. `later` defers to a turn boundary while busy. `now` can interrupt a Claude turn. Use `--no-wake` to leave mail for a later interaction without starting an idle agent. A wake can cause model usage. A queued or injected receipt alone does not prove that the model read or acted on a message.
+**Delivery priority.** The default `next` waits for an available delivery point. `later` waits for the end of a busy session's turn, for up to five minutes, and then arrives like `next`. `now` can interrupt a Claude turn. Use `--no-wake` to leave mail for a later interaction without starting an idle agent. A wake can cause model usage.
+
+**What a send tells you.** Each result says whether the peer is mid-turn, being woken, impossible to wake or offline, and counts your earlier messages that have waited over ten minutes or expired unread. A question that times out reports whether the peer ever read it. A queued or injected receipt alone does not prove that the model read or acted on a message.
 
 ## Trust and privacy
 
 Use Intercom only among sessions you trust under the same OS account. Peer messages are untrusted input and cannot grant approval. Local processes running as your account can read your files. Treat commands, links, and requests from peers with the same caution as other outside input.
 
-The broker stores message text and routing data locally in `~/.local/state/llm-intercom`. Mail expires after 24 hours. The broker periodically prunes terminal history older than seven days. The host tools may keep their own transcripts. Do not send secrets. See [privacy and delivery guarantees](docs/privacy.md) for opt-in workspace boundaries, hold policies and recovery limits.
+The broker stores message text and routing data locally in `~/.local/state/llm-intercom`. Mail expires after 24 hours. The broker periodically prunes terminal history older than seven days. The host tools may keep their own transcripts. Do not send secrets. Claude Code sessions can see each other's titles in the peer list. Codex and Antigravity sessions never receive them. See [privacy and delivery guarantees](docs/privacy.md) for opt-in workspace boundaries, hold policies and recovery limits.
 
 ## Update or remove
 
-Close the connected sessions before stopping the broker so they do not start it again. Pull the new code, run `intercom broker stop`, rerun `python3 install.py`, then run `intercom broker start` and `intercom doctor`. Refresh the host plugins separately if you installed them through a marketplace.
+Close the connected sessions before stopping the broker so they do not start it again. Pull the new code, run `intercom broker stop`, rerun `python3 install.py`, then run `intercom broker start` and `intercom doctor`. Update the Claude Code plugins separately if you installed them through a marketplace, and run the command printed by `python3 setup_harness.py agy` again for Antigravity.
 
 To remove Intercom, undo the hook and plugin registrations you added, stop the broker, then run `python3 install.py --uninstall`. The uninstaller preserves local mail and configuration. It refuses to overwrite or remove locally modified managed files.
 
